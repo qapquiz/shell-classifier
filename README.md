@@ -64,6 +64,41 @@ secret managers, services / boot / firewall / SELinux, security tooling, anti-fo
 Extending it is data-driven: add an entry to `SIMPLE` (fixed verdict), `PKG_SUB` / `SUBCMD` (subcommand tables), or a
 `rule_*` function registered in `RULES`.
 
+## Use with tuios (`after-agent-state` → `peek-prompt` → classify → `respond`)
+
+`tuios_hook.py` is a tuios hook. When a pane enters `needs_input`, tuios's daemon runs it with
+`TUIOS_WINDOW_ID` / `TUIOS_SESSION_ID`; it calls `tuios peek-prompt --json`, extracts the shell call behind the
+approval prompt, classifies it, and answers by policy:
+
+| verdict | default | env override |
+|---|---|---|
+| `NOT_FLAGGED` | `respond approve` | `TUIOS_HOOK_ON_CLEAN=approve\|notify\|none` |
+| `RISKY` | `respond deny` | `TUIOS_HOOK_ON_RISKY=deny\|none` |
+| `REVIEW` | left for the human | — |
+
+It never sends `approve_always`, never answers a prompt tuios itself marked risky, and logs every decision as JSON.
+Start with `TUIOS_HOOK_DRY_RUN=1` to only log.
+
+```toml
+# ~/.config/tuios/config.toml
+[hooks]
+after-agent-state = ["python3 /path/to/shell-classifier/tuios_hook.py"]
+
+[notifications.agent]
+suppress_focused = false   # otherwise the hook skips the pane you are looking at
+settle_seconds = 1         # default 2
+
+[daemon]
+respond_from_shell = true  # the hook is a daemon child outside every pane, so it may respond
+```
+
+Keep `[agents.approvals]` off for harnesses the hook answers: a held approval needs a live client nonce
+(`reply-approval`), so a hook can never answer it. The command is read from the screen (Claude Code's tool box,
+the `Bash(...)` form, or the `approve bash: …` dialog message), so very long multi-line commands may be cut —
+for an exact command string use the harness's own `PreToolUse` hook instead and call `classify()` there.
+
+`test_tuios_hook.py` runs the hook end to end against a fake `tuios` CLI.
+
 ## Files
 
 | File | Purpose |
@@ -71,6 +106,8 @@ Extending it is data-driven: add an entry to `SIMPLE` (fixed verdict), `PKG_SUB`
 | `cmd_classify.py` | the classifier (library + CLI) |
 | `test_cmd_classify.py` | 1,100-case regression suite — `python3 test_cmd_classify.py` |
 | `bench_cmd_classify.py` | latency benchmark — `python3 bench_cmd_classify.py [--iterations N] [--profile]` |
+| `tuios_hook.py` | tuios `after-agent-state` hook: peek the approval prompt, classify the shell call, respond by policy |
+| `test_tuios_hook.py` | end-to-end test of the hook against a fake `tuios` CLI |
 
 ## Benchmark
 
