@@ -99,6 +99,40 @@ for an exact command string use the harness's own `PreToolUse` hook instead and 
 
 `test_tuios_hook.py` runs the hook end to end against a fake `tuios` CLI.
 
+## Use with Claude Code (`PermissionRequest` hook → classify → `tuios agent-hook`)
+
+`claude_permission_guard.py` wraps `tuios agent-hook` on Claude Code's `PermissionRequest` event. Because Claude Code passes the full `tool_input.command` JSON on `stdin`, long multi-line commands are never cut off and non-`Bash` tools (`Edit`, `Write`, MCP) are forwarded directly to `tuios agent-hook` untouched (and not logged).
+
+| verdict | default | env override |
+|---|---|---|
+| `NOT_FLAGGED` | Claude Code `allow` JSON (no TUIOS alert) | `CLAUDE_GUARD_ON_CLEAN=allow\|escalate` |
+| `RISKY` | Claude Code `deny` JSON with reasons | `CLAUDE_GUARD_ON_RISKY=deny\|escalate` |
+| `REVIEW` | forwarded to `tuios agent-hook` | — |
+
+Install tuios's normal hooks first (`tuios integration install claude-code`), then point only `PermissionRequest` in `~/.claude/settings.json` at the guard:
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/shell-classifier/claude_permission_guard.py claude-code --integration 1"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Unlike `tuios_hook.py`, `[agents.approvals]` can stay enabled for `claude-code` so escalated `REVIEW` and non-`Bash` prompts still land in the tuios Inbox, while `NOT_FLAGGED` commands approve in `< 1 ms` with zero `needs_input` or notification noise. Decisions append as JSON lines to `~/.local/state/shell-classifier/claude-permission-guard.log` (`CLAUDE_GUARD_LOG`); set `CLAUDE_GUARD_DRY_RUN=1` to log verdicts while forwarding every prompt to `tuios agent-hook`.
+
+`test_claude_permission_guard.py` runs the guard end to end against a fake `tuios` CLI.
+
 ## Files
 
 | File | Purpose |
@@ -108,6 +142,8 @@ for an exact command string use the harness's own `PreToolUse` hook instead and 
 | `bench_cmd_classify.py` | latency benchmark — `python3 bench_cmd_classify.py [--iterations N] [--profile]` |
 | `tuios_hook.py` | tuios `after-agent-state` hook: peek the approval prompt, classify the shell call, respond by policy |
 | `test_tuios_hook.py` | end-to-end test of the hook against a fake `tuios` CLI |
+| `claude_permission_guard.py` | Claude Code `PermissionRequest` wrapper around `tuios agent-hook` |
+| `test_claude_permission_guard.py` | end-to-end test of the Claude Code guard against a fake `tuios` CLI |
 
 ## Benchmark
 
