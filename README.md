@@ -89,3 +89,7 @@ Python 3.14, single process, 15,600 calls, GC paused during timing:
 - Static: variables are not resolved (`rm -rf $DIR` → `REVIEW` when recursive). Policy thresholds (e.g. which `--force` flags are `REVIEW`) are table entries you can tune.
 - bash-like grammar only (what `shlex` understands).
 - `ssh host -p 2222` is `REVIEW` because OpenSSH really treats `-p 2222` as the remote command — options must precede the host.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
