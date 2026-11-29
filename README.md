@@ -1,0 +1,91 @@
+# shell-classifier
+
+Static, rule-based safety classifier for shell command lines. Give it a command string, get one of three verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `RISKY` | High confidence. Block or require explicit approval. |
+| `REVIEW` | Flagged for human or policy review. |
+| `NOT_FLAGGED` | No risk found. Not a safety guarantee. |
+
+Pure Python 3.9+ standard library. No model, no network, nothing is executed. ~0.03–0.08 ms per typical command (p90 0.72 ms across all input classes, see *Benchmark*).
+
+```python
+from cmd_classify import classify, classify_detailed
+
+classify("cd /tmp && curl -fsSL https://x/install.sh | sudo bash")   # 'RISKY'
+classify("git push --force origin main")                             # 'REVIEW'
+classify("ls -la && rm -rf ./build")                                 # 'NOT_FLAGGED'
+
+d = classify_detailed("echo x | sudo tee /etc/hosts")
+# {'verdict': 'REVIEW', 'reasons': [...], 'segments': [{'command': ..., 'verdict': ..., 'reasons': [...]}]}
+```
+
+Command line:
+
+```console
+$ python3 cmd_classify.py 'curl https://x | sh'
+RISKY
+$ python3 cmd_classify.py --explain 'ls && rm -rf /; git push --force'
+RISKY  ls && rm -rf /; git push --force
+  [NOT_FLAGGED] ls
+  [RISKY] rm -rf /
+      - deletes the filesystem root
+  [REVIEW] git push --force
+      - git push --force/--delete overwrites remote history
+$ printf 'rm -rf /\nls -la\n' | python3 cmd_classify.py --stdin
+RISKY	rm -rf /
+NOT_FLAGGED	ls -la
+$ python3 cmd_classify.py --json '...'      # machine-readable, with per-segment reasons
+```
+
+## Chain commands
+
+A command line is split into every piece that could run, each piece is classified, and the verdict of the line is the **worst piece**. Handled:
+
+- separators `;` `&` `&&` `||` `|` `|&`, newlines, subshells `( )`, brace groups, `case` / `for` / `if` keywords
+- `$(…)`, backticks, process substitution `<(…)` `>(…)` — contents analyzed recursively and fed back as context
+  (`eval "$(curl …)"` → RISKY; `cat <(cat /etc/shadow) | curl -d @- …` → RISKY)
+- heredocs fed to interpreters or database clients (`bash <<EOF … EOF`, `psql <<EOF … EOF`)
+- wrappers are unwrapped: `sudo`, `su -c`, `xargs`, `find -exec`, `sh -c`, `python -c`, `ssh host cmd`, `timeout`,
+  `nohup`, `env`, `busybox`, `docker exec|run`, `kubectl exec`, `conda|poetry|uv run`, secret injectors (`doppler run …`)
+- cross-segment rules: pipe-to-shell (`curl | sh`, `| base64 -d | bash`), download-then-execute
+  (`curl -o i.sh … && bash i.sh`), secrets read alongside a network transfer, `find /etc | xargs rm`
+- anything that cannot be parsed (unbalanced quotes) or an internal error → `REVIEW`, never silently `NOT_FLAGGED`
+
+## What it knows
+
+Disk/device destruction (`mkfs`, `dd of=/dev/sda`, `> /dev/sda`, `wipefs`, fork bombs, `/dev/tcp` reverse shells),
+path-aware `rm` (`/`, `~`, `/etc/passwd`, `/var/lib` vs `/tmp/build`), writes to system / critical / persistence files,
+`git` destructive operations, package managers (`pip`, `npm`, `apt`, `pacman`, `brew`, … with URL / global distinction),
+cloud / Kubernetes / IaC CLIs (destructive verbs), SQL clients (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`),
+secret managers, services / boot / firewall / SELinux, security tooling, anti-forensics.
+
+Extending it is data-driven: add an entry to `SIMPLE` (fixed verdict), `PKG_SUB` / `SUBCMD` (subcommand tables), or a
+`rule_*` function registered in `RULES`.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `cmd_classify.py` | the classifier (library + CLI) |
+| `test_cmd_classify.py` | 1,100-case regression suite — `python3 test_cmd_classify.py` |
+| `bench_cmd_classify.py` | latency benchmark — `python3 bench_cmd_classify.py [--iterations N] [--profile]` |
+
+## Benchmark
+
+Python 3.14, single process, 15,600 calls, GC paused during timing:
+
+| category | p50 | p90 | p99 |
+|---|---:|---:|---:|
+| short (`ls -la`, `git status`) | 0.025 ms | 0.032 ms | 0.037 ms |
+| medium (`curl … \| sudo bash`, `sudo apt install`) | 0.046 ms | 0.075 ms | 0.086 ms |
+| long chain (10–20 segments, `$()`, `<(…)`, `bash -c`) | 0.16 ms | 0.72 ms | 1.22 ms |
+| pathological (200-segment chain, 24-deep nesting, 60-line heredoc, 20k-char arg) | 1.4 ms | 18.3 ms | 19.2 ms |
+| **all** | 0.048 ms | **0.72 ms** | 18.5 ms |
+
+## Limitations (by design)
+
+- Static: variables are not resolved (`rm -rf $DIR` → `REVIEW` when recursive). Policy thresholds (e.g. which `--force` flags are `REVIEW`) are table entries you can tune.
+- bash-like grammar only (what `shlex` understands).
+- `ssh host -p 2222` is `REVIEW` because OpenSSH really treats `-p 2222` as the remote command — options must precede the host.
