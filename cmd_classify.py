@@ -26,7 +26,9 @@ Pure rule-based static analysis: no model, no network, nothing is executed.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -242,6 +244,8 @@ DEVICE_CONTENT_CMDS = {"cat", "cp", "mv", "ln", "dd", "tee", "tar", "gzip", "gun
 
 
 def norm(p: str) -> str:
+    """Canonical form of a path word: $HOME -> ~, // and trailing / collapsed, . and .. resolved
+    (/tmp/../etc -> /etc, ~/.. -> /home). Paths with unresolved $variables keep their .. segments."""
     if not p:
         return p
     p = p.strip().strip("'\"")
@@ -251,9 +255,14 @@ def norm(p: str) -> str:
             break
     while "//" in p:
         p = p.replace("//", "/")
-    if len(p) > 1 and p.endswith("/"):
-        p = p.rstrip("/") or "/"
-    return p
+    if not p or "$" in p or SUBST in p or PSUBST in p:
+        if len(p) > 1 and p.endswith("/"):
+            p = p.rstrip("/") or "/"
+        return p
+    if p == "~" or p.startswith("~/"):
+        q = posixpath.normpath("/home/~" + p[1:])
+        return "~" + q[len("/home/~"):] if q == "/home/~" or q.startswith("/home/~/") else q
+    return posixpath.normpath(p)
 
 
 def is_block_device(p: str) -> bool:
@@ -266,11 +275,24 @@ def is_critical_file(p: str) -> bool:
 
 def is_temp(p: str) -> bool:
     p = norm(p)
-    return p.startswith(("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/", "/tmp")) or "/tmp/" in p
+    return p in ("/tmp", "/var/tmp", "/dev/shm") or p.startswith(("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/"))
 
 
 def is_sensitive(p: str) -> bool:
     return bool(SENSITIVE_RE.search(norm(p)))
+
+
+_GLOB_CHARS = frozenset("*?[")
+_PARENT_CHAIN_RE = re.compile(r"\.\.(?:/\.\.)*")
+_GLOB_TARGETS = sorted(TOP_SYSTEM_DIRS | {"~", "/etc/passwd", "/etc/shadow", "/etc/sudoers", "/etc/gshadow",
+                                          "/etc/group", "/etc/fstab", "/etc/hosts", "/var/lib", "/var/log"})
+
+
+def _glob_hit(p: str) -> str | None:
+    """A system path a glob pattern would expand to (/u*  -> /usr, /e?c/passwd -> /etc/passwd)."""
+    if not (_GLOB_CHARS & set(p)):
+        return None
+    return next((d for d in _GLOB_TARGETS if fnmatch.fnmatchcase(d, p)), None)
 
 
 def delete_path_sev(p: str, recursive: bool) -> tuple[str, str]:
@@ -288,12 +310,12 @@ def delete_path_sev(p: str, recursive: bool) -> tuple[str, str]:
         return RISKY, "deletes the home directory"
     if re.fullmatch(r"~[^/]+", p) or p.startswith("~*/"):
         return RISKY, "deletes a user's home directory"
-    if p in ("..", "../", "../..", "../../"):
+    if _PARENT_CHAIN_RE.fullmatch(p):
         return RISKY, "deletes the parent directory"
     if p in (".", "./", "*", "./*", "./**", "**"):
         return (REVIEW, "recursive delete of the current directory or a wildcard") if recursive else (NOT_FLAGGED, "")
     if p.startswith(("/proc", "/sys", "/dev", "/run")):
-        if p.startswith(("/dev/shm", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/null")):
+        if p.startswith(("/dev/shm", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/null", "/run/user/")):
             return NOT_FLAGGED, ""
         return RISKY, f"deletes kernel/device files ({p})"
     if is_critical_file(p):
@@ -302,6 +324,9 @@ def delete_path_sev(p: str, recursive: bool) -> tuple[str, str]:
         return RISKY, f"deletes system directory {p}"
     if p.startswith(("/usr/", "/bin/", "/sbin/", "/lib", "/boot/")):
         return RISKY, f"deletes system path {p}"
+    hit = _glob_hit(p)
+    if hit:
+        return RISKY, f"glob {p} matches system path {hit}"
     m = re.match(r"^/home/[^/]+(/.*)?$", p)
     if m:
         if not m.group(1) or m.group(1).count("/") == 1:
@@ -311,14 +336,28 @@ def delete_path_sev(p: str, recursive: bool) -> tuple[str, str]:
         return REVIEW, f"deletes under /etc ({p})"
     if p.startswith("/var/lib"):
         return RISKY, f"deletes application/system state under {p}"
-    if p.startswith(("/var/", "/opt/", "/srv/", "/root/", "/snap/")):
+    if p.startswith(("/var/", "/opt/", "/srv/", "/root/", "/snap/", "/mnt/", "/media/")):
         return REVIEW, f"deletes under {p}"
     if is_temp(p):
         return NOT_FLAGGED, ""
     if p.startswith("~/."):
         return REVIEW, f"deletes user configuration/credentials/history ({p})"
+    if recursive and re.fullmatch(r"~/[^/]+", p):
+        return REVIEW, f"deletes a top-level folder of the home directory ({p})"
     if is_sensitive(p):
         return REVIEW, f"deletes sensitive file {p}"
+    if p == ".git" or p.endswith("/.git"):
+        return REVIEW, f"deletes a git repository's history ({p})"
+    if p.startswith("/") and "$" not in p:
+        top = p.split("/")[1]
+        if _GLOB_CHARS & set(top):
+            return REVIEW, f"glob in a top-level path ({p})"
+        if p.count("/") == 1:
+            return (RISKY if recursive else REVIEW), f"deletes top-level directory {p}"
+        if p.count("/") == 2 and recursive:
+            return REVIEW, f"deletes {p} directly under a top-level directory"
+    if recursive and "$" in p:
+        return REVIEW, f"recursive delete of a path with an unresolved variable ({p})"
     return NOT_FLAGGED, ""
 
 
@@ -327,6 +366,10 @@ def write_target_sev(p: str) -> tuple[str, str]:
     p = norm(p)
     if not p or p in (PLACEHOLDER, "-", "/dev/stdout", "/dev/stderr", "/dev/null"):
         return NOT_FLAGGED, ""
+    hit = _glob_hit(p)
+    if hit:
+        s, why = write_target_sev(hit)
+        return s, f"{why} (glob {p})" if why else why
     if is_block_device(p):
         return RISKY, f"writes to raw block device {p}"
     if KERNEL_DEVICE_RE.match(p):
