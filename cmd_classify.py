@@ -91,6 +91,8 @@ class Ctx:
         self.net_subst = False      # a $(...) / `...` in the command fetches from the network
         self.secret_subst = False   # ... reads secrets
         self.ps_net = False         # a <(...) process substitution fetches from the network
+        self.ps_exec = False        # a >(...) process substitution feeds an interpreter (tee >(sh))
+        self.brace_groups: set[str] = set()   # unquoted {a,b} groups seen in the text (expanded by bash)
 
 
 class Acc:
@@ -441,7 +443,8 @@ def tokenize(text: str) -> list[str]:
 
 
 _COMMENT_BOUNDARY = set(" \t\n;|&()<>")
-_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*\\?['\"]?([A-Za-z_][A-Za-z0-9_]*)")
+# `<<word` / `<<-word`; the word may be (partly) quoted or backslash-escaped: <<'END-X', <<"a.b", <<\EOF, <<E"O"F
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*((?:'[^'\n]*'|\"[^\"\n]*\"|\\.|[^\s;&|<>()'\"\\])+)")
 
 
 def _in_quote(line: str, pos: int) -> bool:
@@ -512,37 +515,230 @@ def _command_names(s: str) -> set[str]:
     return names
 
 
+def _arith_spans(line: str) -> list[tuple[int, int]]:
+    """Spans of `$(( ))` / `(( ))` arithmetic, where `<<` is a shift, not a heredoc."""
+    spans = []
+    k = line.find("((")
+    while k != -1:
+        end = _match_paren(line, k)
+        if end == -1:
+            spans.append((k, len(line)))
+            break
+        spans.append((k, end))
+        k = line.find("((", end + 1)
+    return spans
+
+
+def _heredoc_ops(line: str) -> list[tuple[re.Match, str, bool]]:
+    """Heredoc operators on one line, in order: (match, delimiter, delimiter_was_quoted)."""
+    ops = []
+    arith = None
+    for m in _HEREDOC_RE.finditer(line):
+        if _in_quote(line, m.start()):
+            continue
+        if arith is None:
+            arith = _arith_spans(line)
+        if any(a <= m.start() <= b for a, b in arith):
+            continue
+        word = m.group(2)
+        quoted = any(c in word for c in "'\"\\")
+        delim = re.sub(r"\\(.)", r"\1", word.replace("'", "").replace('"', "")) if quoted else word
+        ops.append((m, delim, quoted))
+    return ops
+
+
+def _heredoc_heads(line: str, m: re.Match) -> set[str]:
+    return _command_names(line[:m.start()]) | _command_names(line[m.end():])
+
+
 def extract_heredocs(text: str, depth: int, ctx: Ctx, nested: list[Result]) -> str:
-    """Remove heredoc bodies. Bodies fed to interpreters/DB clients are analyzed."""
+    """Remove heredoc bodies. Bodies fed to interpreters/DB clients are analyzed; unquoted bodies
+    still expand $(...) and `...`, so their substitutions are analyzed too."""
     lines = text.split("\n")
     out: list[str] = []
     i = 0
     while i < len(lines):
         line = lines[i]
         out.append(line)
-        m = _HEREDOC_RE.search(line)
-        if m and not _in_quote(line, m.start()):
-            delim = m.group(1)
+        i += 1
+        for m, delim, quoted in _heredoc_ops(line):
             body: list[str] = []
-            i += 1
             while i < len(lines) and lines[i].strip() != delim:
                 body.append(lines[i])
                 i += 1
             if i < len(lines):
                 i += 1  # drop the terminator line too
-            heads = _command_names(line[:m.start()]) | _command_names(line[m.end():])
+            else:
+                nested.append(Result(REVIEW, [], [Segment(f"<<{delim}", "", REVIEW,
+                                                          [f"heredoc <<{delim} is never terminated"])]))
+            heads = _heredoc_heads(line, m)
             body_text = "\n".join(body)
             if heads & (INTERPRETERS | {"eval", "xargs", "source", "."}):
                 nested.append(analyze(body_text, depth + 1, ctx))
-            elif heads & DB_CLIENTS:
+                continue
+            if not quoted:
+                extract_substitutions(body_text, depth, ctx, nested)
+            if heads & DB_CLIENTS:
                 nested.append(_sql_check(body_text))
             elif _DEVTCP_RE.search(body_text) or _FORKBOMB_RE.search(body_text):
                 nested.append(Result(RISKY, ["heredoc contains a network shell redirection / fork bomb"],
                                      [Segment("heredoc body", "", RISKY,
                                               ["heredoc contains a network shell redirection / fork bomb"])]))
-            continue
-        i += 1
     return "\n".join(out)
+
+
+def _join_continuations(text: str) -> str:
+    """Drop backslash-newline line continuations (outside single quotes), as bash does."""
+    if "\\\n" not in text:
+        return text
+    out = []
+    sq = dq = False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and not sq:
+            if text.startswith("\n", i + 1):
+                i += 2
+                continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and not dq:
+            sq = not sq
+        elif c == '"' and not sq:
+            dq = not dq
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+_ANSI_C_ESC = re.compile(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)", re.S)
+_ANSI_C_SIMPLE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f",
+                  "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c_decode(body: str) -> str:
+    def rep(m: re.Match) -> str:
+        e = m.group(1)
+        try:
+            if e[0] in "xuU" and len(e) > 1:
+                return chr(int(e[1:], 16))
+            if e[0] in "01234567":
+                return chr(int(e, 8) & 0xFF)
+        except (ValueError, OverflowError):
+            return ""
+        if e[0] == "c" and len(e) == 2:
+            return chr(ord(e[1]) & 0x1F)
+        return _ANSI_C_SIMPLE.get(e, "\\" + e)
+    return _ANSI_C_ESC.sub(rep, body)
+
+
+_IFS_RE = re.compile(r"\$(?:IFS(?![A-Za-z0-9_])|\{IFS[^}]*\})")
+_BRACE_STOP = set(" \t\n;|&<>()'\"`")
+
+
+def _normalize_words(text: str, ctx: Ctx) -> str:
+    """Rewrite shell quoting forms shlex does not understand (outside quotes):
+    $'..' (ANSI-C) is decoded, $".." becomes "..", $IFS / ${IFS} becomes a space.
+    Unquoted brace groups ({a,b}) are recorded in ctx so classify_segment can expand them."""
+    if "$" not in text and "{" not in text:
+        return text
+    out: list[str] = []
+    sq = dq = False
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and not sq:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if not sq and not dq and c == "$" and text.startswith("$'", i):
+            k = i + 2
+            while k < n and text[k] != "'":
+                k += 2 if text[k] == "\\" else 1
+            out.append(shlex.quote(_ansi_c_decode(text[i + 2:k])))
+            i = k + 1
+            continue
+        if not sq and not dq and c == "$" and text.startswith('$"', i):
+            i += 1
+            continue
+        if not sq and not dq and c == "$":
+            m = _IFS_RE.match(text, i)
+            if m:
+                out.append(" ")
+                i = m.end()
+                continue
+        if not sq and not dq and c == "{" and (i == 0 or text[i - 1] != "$"):
+            d, k, top_comma = 0, i, False
+            while k < n and text[k] not in _BRACE_STOP:
+                if text[k] == "{":
+                    d += 1
+                elif text[k] == "}":
+                    d -= 1
+                    if d == 0:
+                        break
+                elif text[k] == "," and d == 1:
+                    top_comma = True
+                k += 1
+            if k < n and d == 0 and top_comma:
+                ctx.brace_groups.add(text[i:k + 1])
+        if c == "'" and not dq:
+            sq = not sq
+        elif c == '"' and not sq:
+            dq = not dq
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_commas(s: str) -> list[str]:
+    parts, d, cur = [], 0, []
+    for ch in s:
+        if ch == "{":
+            d += 1
+        elif ch == "}":
+            d -= 1
+        if ch == "," and d == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _brace_expand(word: str, limit: int = 64) -> list[str]:
+    depth, start = 0, -1
+    for i, ch in enumerate(word):
+        if ch == "{" and (i == 0 or word[i - 1] != "$"):
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                parts = _split_top_commas(word[start + 1:i])
+                if len(parts) > 1:
+                    out: list[str] = []
+                    for p in parts:
+                        for e in _brace_expand(word[:start] + p + word[i + 1:], limit):
+                            out.append(e)
+                            if len(out) >= limit:
+                                return out
+                    return out
+    return [word]
+
+
+def _expand_braces(tokens: list[str], ctx: Ctx) -> list[str]:
+    if not ctx.brace_groups:
+        return tokens
+    out: list[str] = []
+    for t in tokens:
+        if "{" in t and any(g in t for g in ctx.brace_groups):
+            out.extend(e for e in _brace_expand(t) if e)
+        else:
+            out.append(t)
+    return out
 
 
 def extract_substitutions(text: str, depth: int, ctx: Ctx, nested: list[Result]) -> str:
@@ -564,6 +760,9 @@ def extract_substitutions(text: str, depth: int, ctx: Ctx, nested: list[Result])
             j = _match_paren(text, i + 1)
             if j == -1:
                 break
+            inner = text[i + 3:j - 1]
+            if "$(" in inner or "`" in inner:          # $(( $(cmd) )) still runs cmd
+                extract_substitutions(inner, depth, ctx, nested)
             i = j + 2 if j + 1 < n and text[j + 1] == ")" else j + 1
             out.append(SUBST)
             continue
@@ -780,7 +979,9 @@ def analyze(command: str, depth: int = 0, ctx: Ctx | None = None) -> Result:
     nested: list[Result] = []
     text = strip_comments(command.replace("\r", ""))
     text = extract_heredocs(text, depth, ctx, nested)
+    text = _join_continuations(text)
     text = extract_substitutions(text, depth, ctx, nested)
+    text = _normalize_words(text, ctx)
     for r in nested:
         res.absorb(r)
         if r.info.network:
@@ -1004,6 +1205,8 @@ def strip_prefix_words(words: list[str], seg: Segment) -> list[str]:
     i, n = 0, len(words)
     while i < n:
         w = words[i]
+        if w in ("case", "for", "select"):
+            return []                    # `case WORD in PAT` / `for NAME in LIST` headers run nothing
         if w in _PREFIX_STRIP:
             i += 1
             continue
@@ -1040,7 +1243,15 @@ def _rule_lookup(cmd: str):
     return None
 
 
-def classify_segment(tokens, depth, ctx):  # noqa: F811
+def _is_dynamic_word(w: str) -> bool:
+    """A command word bash builds at runtime (variable, glob, partial substitution): unknowable statically."""
+    if w in ("[", "[[", SUBST, PSUBST) or base(w) in (SUBST, PSUBST):
+        return False
+    return "$" in w or SUBST in w or PSUBST in w or any(ch in w for ch in "*?[")
+
+
+def classify_segment(tokens, depth, ctx):
+    tokens = _expand_braces(tokens, ctx)
     seg = Segment(shlex.join(tokens))
     extras = []
     words, redirs = _split_redirects(tokens)
@@ -1071,7 +1282,11 @@ def classify_segment(tokens, depth, ctx):  # noqa: F811
             declined = True
             break
         words = strip_prefix_words(new, seg)
-    if words:
+    if words and _is_dynamic_word(words[0]):
+        seg.cmd = words[0]
+        seg.info.interpreter_stdin = True     # `| $SHELL`: may well be an interpreter reading stdin
+        seg_add(seg, REVIEW, f"command name is built at runtime ({words[0]}), cannot be resolved statically")
+    elif words:
         cmd = base(words[0])
         seg.cmd = cmd
         rule = _rule_lookup(cmd) if not declined else RULES.get(cmd) or _rule_lookup(cmd)
@@ -1388,6 +1603,7 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
 def default_rule(word0: str, args: list[str], seg: Segment, ctx: Ctx) -> tuple[str, list[str]]:
     cmd = base(word0)
     if cmd in (SUBST, PSUBST):
+        seg.info.interpreter_stdin = True
         if cmd == SUBST:
             return (RISKY, ["executes command-substitution output fetched from the network"]) if ctx.net_subst \
                 else (REVIEW, ["executes command-substitution output as a command"])
