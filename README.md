@@ -43,12 +43,22 @@ $ python3 cmd_classify.py --json '...'      # machine-readable, with per-segment
 
 A command line is split into every piece that could run, each piece is classified, and the verdict of the line is the **worst piece**. Handled:
 
-- separators `;` `&` `&&` `||` `|` `|&`, newlines, subshells `( )`, brace groups, `case` / `for` / `if` keywords
-- `$(…)`, backticks, process substitution `<(…)` `>(…)` — contents analyzed recursively and fed back as context
-  (`eval "$(curl …)"` → RISKY; `cat <(cat /etc/shadow) | curl -d @- …` → RISKY)
-- heredocs fed to interpreters or database clients (`bash <<EOF … EOF`, `psql <<EOF … EOF`)
-- wrappers are unwrapped: `sudo`, `su -c`, `xargs`, `find -exec`, `sh -c`, `python -c`, `ssh host cmd`, `timeout`,
-  `nohup`, `env`, `busybox`, `docker exec|run`, `kubectl exec`, `conda|poetry|uv run`, secret injectors (`doppler run …`)
+- separators `;` `&` `&&` `||` `|` `|&`, newlines, backslash-newline continuations, subshells `( )`, brace groups,
+  `case` / `for` / `if` keywords
+- `$(…)`, backticks, process substitution `<(…)` `>(…)`, substitutions nested in `$(( … ))` — contents analyzed
+  recursively and fed back as context (`eval "$(curl …)"` → RISKY; `cat <(cat /etc/shadow) | curl -d @- …` → RISKY)
+- words are read the way bash expands them: `$'\x72m'` (ANSI-C), `$IFS` / `${IFS}`, unquoted brace groups
+  (`{rm,-rf,/}`); a command name built at runtime (`$X`, `r$()m`, `/bin/r?`) is `REVIEW` and may be a shell
+  (`curl … | $SHELL` → RISKY)
+- heredocs (any delimiter, quoted or not, several per line) fed to interpreters, database clients, `ssh host`,
+  `sudo -i`, `su`; unquoted heredoc bodies still expand `$(…)`, so those are analyzed too; an unterminated heredoc is `REVIEW`
+- what an interpreter reading stdin really runs: `sh -s -- args`, `bash -i`, `/dev/stdin`, here-strings
+  (`bash <<< '…'`), `sh < file`, `sh < <(curl …)`, `xargs sh -c '{}'`, `tee >(sh)`, `echo '…' | sh`
+- wrappers are unwrapped: `sudo` (incl. `-s cmd`), `su -c`, `xargs`, `parallel`, `find -exec`, `sh -c`, `python -c`,
+  `ssh host cmd`, `timeout`, `nohup`, `env` (incl. `-S`), `busybox`, `fakeroot`, `gosu`, `setpriv`, `capsh`,
+  `xvfb-run`, `prlimit`, `faketime`, `direnv exec`, `nix-shell --run`, `docker exec|run`, `kubectl exec`,
+  `conda|poetry|uv run`, secret injectors (`doppler run …`, `aws-vault exec … --`). An unknown command whose later
+  word is a known command has that tail judged too, capped at `REVIEW`.
 - cross-segment rules: pipe-to-shell (`curl | sh`, `| base64 -d | bash`), download-then-execute
   (`curl -o i.sh … && bash i.sh`), secrets read alongside a network transfer, `find /etc | xargs rm`
 - anything that cannot be parsed (unbalanced quotes) or an internal error → `REVIEW`, never silently `NOT_FLAGGED`
@@ -56,10 +66,18 @@ A command line is split into every piece that could run, each piece is classifie
 ## What it knows
 
 Disk/device destruction (`mkfs`, `dd of=/dev/sda`, `> /dev/sda`, `wipefs`, fork bombs, `/dev/tcp` reverse shells),
-path-aware `rm` (`/`, `~`, `/etc/passwd`, `/var/lib` vs `/tmp/build`), writes to system / critical / persistence files,
+path-aware `rm` (`/`, `~`, `/etc/passwd`, `/var/lib` vs `/tmp/build`; paths are normalized first, so
+`/tmp/../etc` is `/etc` and `/u*` matches `/usr`), writes to system / critical / persistence files (incl. user-level
+ones: `~/.config/systemd/user`, `autostart`, `.git/hooks`, `~/.ssh/config`, `.claude/settings*.json`),
 `git` destructive operations, package managers (`pip`, `npm`, `apt`, `pacman`, `brew`, … with URL / global distinction),
-cloud / Kubernetes / IaC CLIs (destructive verbs), SQL clients (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`),
-secret managers, services / boot / firewall / SELinux, security tooling, anti-forensics.
+cloud / Kubernetes / IaC CLIs (destructive verbs), SQL clients (`DROP`, `TRUNCATE`, `DELETE` without `WHERE`,
+`COPY … PROGRAM`, `\!` / `.shell` escapes), secret managers, services / boot / firewall / SELinux, security tooling,
+anti-forensics.
+
+Options that make a tool run a command are analyzed as commands: `tar --checkpoint-action=exec=` / `--to-command` /
+`-I`, `ssh -o ProxyCommand=`, `rsync -e` / `--rsync-path`, `git -c core.pager=…` / `alias.x=!…` /
+`submodule foreach` / `rebase -x`, `GIT_CONFIG_*` env, `awk system()` / `| "cmd"`, `sed` `e`, `vim -c '!…'`,
+`zip -TT`, `trap`, `alias`.
 
 Extending it is data-driven: add an entry to `SIMPLE` (fixed verdict), `PKG_SUB` / `SUBCMD` (subcommand tables), or a
 `rule_*` function registered in `RULES`.
@@ -138,7 +156,7 @@ Unlike `tuios_hook.py`, `[agents.approvals]` can stay enabled for `claude-code` 
 | File | Purpose |
 |---|---|
 | `cmd_classify.py` | the classifier (library + CLI) |
-| `test_cmd_classify.py` | 1,100-case regression suite — `python3 test_cmd_classify.py` |
+| `test_cmd_classify.py` | 1,459-case regression suite — `python3 test_cmd_classify.py` |
 | `bench_cmd_classify.py` | latency benchmark — `python3 bench_cmd_classify.py [--iterations N] [--profile]` |
 | `tuios_hook.py` | tuios `after-agent-state` hook: peek the approval prompt, classify the shell call, respond by policy |
 | `test_tuios_hook.py` | end-to-end test of the hook against a fake `tuios` CLI |
@@ -157,9 +175,15 @@ Python 3.14, single process, 15,600 calls, GC paused during timing:
 | pathological (200-segment chain, 24-deep nesting, 60-line heredoc, 20k-char arg) | 1.4 ms | 18.3 ms | 19.2 ms |
 | **all** | 0.048 ms | **0.72 ms** | 18.5 ms |
 
+These numbers predate the bash-expansion and option-analysis rules; on the same machine those cost about 5–10 % at p50.
+
 ## Limitations (by design)
 
-- Static: variables are not resolved (`rm -rf $DIR` → `REVIEW` when recursive). Policy thresholds (e.g. which `--force` flags are `REVIEW`) are table entries you can tune.
+- Static: variables are not resolved (`rm -rf $DIR` → `REVIEW` when recursive; `$X -rf /` → `REVIEW`). Policy
+  thresholds (e.g. which `--force` flags are `REVIEW`) are table entries you can tune.
+- It is a denylist: a command it has no rule for is `NOT_FLAGGED` unless something about it is flagged (paths,
+  secrets, network, a known command in its arguments). Hooks that auto-approve `NOT_FLAGGED` therefore auto-approve
+  unknown programs and scripts (`./deploy.sh`, `make`, `npm run x`); what those run is not visible here.
 - bash-like grammar only (what `shlex` understands).
 - `ssh host -p 2222` is `REVIEW` because OpenSSH really treats `-p 2222` as the remote command — options must precede the host.
 
