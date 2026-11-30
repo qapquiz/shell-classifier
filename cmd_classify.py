@@ -177,7 +177,7 @@ RC_FILE_RE = re.compile(
     r"zlogin|kshrc|cshrc|tcshrc|bash_aliases|bash_logout|xinitrc|xsession|pam_environment|"
     r"bash_history|zsh_history|python_history|mysql_history|psql_history|lesshst|wget-hsts|"
     r"viminfo|lesskey|inputrc)(?:\.local)?$|"
-    r"^(?:~|/home/[^/]+|/root)?/\.config/fish/(?:config\.fish|confd/.*)$|"
+    r"^(?:~|/home/[^/]+|/root)?/\.config/fish/(?:config\.fish|conf\.d/.*)$|"
     r"^/etc/(?:profile|bash\.bashrc|zsh(?:/.*)?|profile\.d(?:/.*)?|bashrc|inputrc|zshenv|zprofile|"
     r"zshrc|csh\.cshrc|csh\.login|X11/Xsession\.d(?:/.*)?)$")
 PERSIST_RE = re.compile(
@@ -188,7 +188,10 @@ PERSIST_RE = re.compile(
     r"alternatives|bash\.completion\.d|hosts\.allow|hosts\.deny|inetd\.conf|xinetd\.d|"
     r"libvirt|polkit-1|sssd|krb5\.conf|openldap|ldap\.conf|nslcd\.conf|wireguard|"
     r"NetworkManager|netplan|wpa_supplicant|containerd|docker|cni|crictl)|"
-    r"^/proc/|^/sys/|autostart/|/\.config/systemd/|/\.ssh/authorized_keys$|/\.ssh/rc$|^/var/spool/cron")
+    r"^/proc/|^/sys/|autostart/|/\.config/systemd/|/\.ssh/authorized_keys$|/\.ssh/rc$|^/var/spool/cron|"
+    r"(?:^|/)\.git/hooks(?:/|$)|(?:^|/)\.ssh/(?:config|environment)$|autostart$|"
+    r"\.config/environment\.d(?:/|$)|/Library/Launch(?:Agents|Daemons)(?:/|$)|"
+    r"site-packages/[^/]*\.pth$|(?:site|user)customize\.py$")
 CRED_WRITE_RE = re.compile(
     r"\.aws/credentials$|\.docker/config\.json$|\.docker/key\.json$|\.kube/config$|\.git-credentials$|"
     r"\.npmrc$|\.pypirc$|\.netrc$|\.pgpass$|\.my\.cnf$|\.boto$|\.s3cfg$|\.htpasswd$|\.htdigest$|"
@@ -197,7 +200,7 @@ CRED_WRITE_RE = re.compile(
     r"\.azure/|\.config/gcloud/|\.oci/|\.alibabacloud/|\.config/doctl/|\.p12$|\.pfx$|\.keystore$|"
     r"\.kdbx$|\.password-store/|\.config/pi/|\.codex/|\.claude/|credentials\.json$|secrets?\.(?:ya?ml|json)$|"
     r"\.gem/credentials|\.cargo/credentials|\.m2/settings\.xml$|\.gradle/gradle\.properties$|"
-    r"\.config/hub$|\.config/glab-cli/|\.terraform\.tfstate|\.gitlab-token$|\.dockercfg$|"
+    r"\.config/hub$|\.config/glab-cli/|(?:^|/)\.?terraform\.tfstate(?:\.backup)?$|\.gitlab-token$|\.dockercfg$|"
     r"anthropic\.key$|openai\.key$|\.vnc/passwd$|\.Xauthority$")
 SENSITIVE_RE = re.compile(
     r"(?:^|/)(?:\.env(?:\.[^/]*)?|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf|\.boto|\.s3cfg|\.htpasswd|"
@@ -214,9 +217,9 @@ SENSITIVE_RE = re.compile(
     r"\.azure/|\.config/gcloud/|\.kube/config|\.docker/config\.json|\.docker/key\.json|\.oci/|"
     r"\.alibabacloud/|\.config/doctl/|\.android/debug\.keystore|\.p12$|\.pfx$|\.keystore$|\.kdbx$|"
     r"\.pem$|\.key$|credentials\.json$|secrets?\.(?:ya?ml|json)$|/proc/(?:self|\d+)/environ|"
-    r"\.config/gh/hosts\.yml$|\.config/glab-cli/|\.config/hub$|\.terraform\.tfstate|\.config/pi/|"
+    r"\.config/gh/hosts\.yml$|\.config/glab-cli/|\.config/hub$|(?:^|/)\.?terraform\.tfstate(?:\.backup)?$|\.config/pi/|"
     r"\.codex/|\.claude/|anthropic\.key$|openai\.key$|\.kube/|\.password-store/|"
-    r"\.vnc/passwd$|\.Xauthority$")
+    r"\.vnc/passwd$|\.Xauthority$|^/(?:var/)?run/secrets/")
 SENSITIVE_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
                  "DYLD_FRAMEWORK_PATH", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONPATH", "PYTHONSTARTUP",
                  "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "NODE_OPTIONS", "NODE_PATH", "GIT_SSH_COMMAND",
@@ -228,6 +231,7 @@ SENSITIVE_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRA
                  "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_PROXY_COMMAND", "SSH_ASKPASS",
                  "GNUPGHOME", "DOCKER_HOST", "DOCKER_CONFIG", "KUBECONFIG", "AWS_SHARED_CREDENTIALS_FILE",
                  "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE"}
+CLAUDE_SETTINGS_RE = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude/hooks(?:/|$)")
 HIST_ENV_RE = re.compile(r"^HIST(?:FILE|SIZE|FILESIZE)$")
 DEVICE_CONTENT_CMDS = {"cat", "cp", "mv", "ln", "dd", "tee", "tar", "gzip", "gunzip", "zcat", "xz",
                         "unxz", "bzip2", "bunzip2", "zstd", "unzstd", "lz4", "unzip", "zip", "7z",
@@ -384,7 +388,11 @@ def write_target_sev(p: str) -> tuple[str, str]:
         return RISKY, "overwrites the home directory"
     if p.endswith("/.ssh/authorized_keys") or p == "~/.ssh/authorized_keys":
         return RISKY, "adds/removes SSH authorized keys (persistent access)"
-    if RC_FILE_RE.match(p) or PERSIST_RE.match(p):
+    if p == "/proc/sysrq-trigger":
+        return RISKY, "writes to /proc/sysrq-trigger (instant reboot/crash)"
+    if CLAUDE_SETTINGS_RE.search(p):
+        return RISKY, f"modifies Claude Code settings/permissions ({p}); can disable this guard"
+    if RC_FILE_RE.match(p) or PERSIST_RE.search(p):
         return REVIEW, f"modifies startup/persistence file {p}"
     if p.startswith(("/proc/", "/sys/")):
         return REVIEW, f"writes to kernel interface {p}"
