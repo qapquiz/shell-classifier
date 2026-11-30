@@ -233,6 +233,24 @@ SENSITIVE_ENV = {"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRA
                  "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE"}
 CLAUDE_SETTINGS_RE = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.claude/hooks(?:/|$)")
 HIST_ENV_RE = re.compile(r"^HIST(?:FILE|SIZE|FILESIZE)$")
+EXEC_ENV_RE = re.compile(r"^(?:GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)|GIT_EXEC_PATH|GIT_TEMPLATE_DIR|GIT_SSH)$")
+PROG_ENV = {"GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "SUDO_ASKPASS"}
+BENIGN_PROGS = {"", "true", "false", ":", "cat", "less", "more", "vim", "vi", "nvim", "nano", "emacs", "code", "subl",
+                "delta", "diff-so-fancy", "sed", "ed"}
+_BASH_FUNC_RE = re.compile(r"^BASH_FUNC_[^=]*(?:%%|\(\))=")
+
+
+def env_assign_sev(name: str, value: str) -> tuple[str, str] | None:
+    """Severity of setting environment variable NAME=VALUE for a command."""
+    if HIST_ENV_RE.match(name):
+        return REVIEW, f"sets {name} (disables shell history)"
+    if name in SENSITIVE_ENV or EXEC_ENV_RE.match(name):
+        return REVIEW, f"overrides {name} (code injection vector)"
+    if name in PROG_ENV:
+        first = value.split()[0] if value.split() else ""
+        if base(first) not in BENIGN_PROGS or "$(" in value or "`" in value or ";" in value:
+            return REVIEW, f"{name} runs a program ({value[:60]})"
+    return None
 DEVICE_CONTENT_CMDS = {"cat", "cp", "mv", "ln", "dd", "tee", "tar", "gzip", "gunzip", "zcat", "xz",
                         "unxz", "bzip2", "bunzip2", "zstd", "unzstd", "lz4", "unzip", "zip", "7z",
                         "split", "csplit", "truncate", "shred", "sort", "head", "tail", "wc", "od",
@@ -1271,13 +1289,16 @@ def strip_prefix_words(words: list[str], seg: Segment) -> list[str]:
         if w in _PREFIX_STRIP:
             i += 1
             continue
+        if _BASH_FUNC_RE.match(w):
+            seg_add(seg, REVIEW, "exports a bash function through the environment (BASH_FUNC_*)")
+            i += 1
+            continue
         m = _ASSIGN_RE.match(w)
         if m:
             name = m.group(1)
-            if HIST_ENV_RE.match(name):
-                seg_add(seg, REVIEW, f"sets {name} (disables shell history)")
-            elif name in SENSITIVE_ENV:
-                seg_add(seg, REVIEW, f"overrides {name} (code injection vector)")
+            hit = env_assign_sev(name, w[m.end():])
+            if hit:
+                seg_add(seg, *hit)
             elif re.search(r"SECRET|TOKEN|PASSW|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL", name, re.I):
                 seg.info.secret = True
                 seg_add(seg, REVIEW, f"sets a secret-looking variable ({name}) on the command line")
@@ -1302,6 +1323,9 @@ def _rule_lookup(cmd: str):
     if a != cmd and a in RULES:
         return RULES[a]
     return None
+
+
+_DEVICE_CHECK_TOO = {"zip", "vim", "vi", "nvim"}   # have a rule, still get the raw block device check
 
 
 def _is_dynamic_word(w: str) -> bool:
@@ -1358,7 +1382,7 @@ def classify_segment(tokens, depth, ctx):
         else:
             v, why = default_rule(words[0], words[1:], seg, ctx)
         seg_add(seg, v, why)
-        if rule is None and cmd in DEVICE_CONTENT_CMDS:
+        if (rule is None or cmd in _DEVICE_CHECK_TOO) and cmd in DEVICE_CONTENT_CMDS:
             for a in words[1:]:
                 if is_block_device(a):
                     seg_add(seg, RISKY, f"accesses raw block device {a}")
@@ -1410,6 +1434,15 @@ def _stdin_feeds(seg: Segment, redirs, words, depth: int, ctx: Ctx, extras: list
                 seg.info.executes = True           # `sh < file` runs that file
                 if is_temp(path):
                     seg_add(seg, REVIEW, "executes a script from a world-writable directory")
+
+
+def run_nested(seg: Segment, extras: list[Segment], cmdline: str, depth: int, ctx: Ctx, prefix: str,
+               floor: str | None = None) -> None:
+    """A tool option runs `cmdline` as a shell command: flag it (floor) and analyze the payload."""
+    if floor:
+        seg_add(seg, REVIEW, floor)
+    if cmdline and cmdline.strip():
+        _absorb_into(seg, extras, analyze(cmdline, depth + 1, ctx), prefix)
 
 
 def inline_code_sev(code: str, ctx: Ctx) -> tuple[str, list[str]]:
@@ -1596,6 +1629,31 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
     return []
 
 
+_SSH_CMD_OPTS = {"proxycommand": None, "localcommand": "ssh LocalCommand runs a local command",
+                 "knownhostscommand": "ssh KnownHostsCommand runs a local command",
+                 "remotecommand": "ssh RemoteCommand runs a command on the remote host"}
+
+
+def _ssh_option_commands(args, seg: Segment, depth: int, ctx: Ctx, extras: list[Segment]) -> None:
+    """-o ProxyCommand=... / LocalCommand=... run shell commands on this machine."""
+    for k, a in enumerate(args):
+        if a == "--":
+            break
+        if a == "-o" and k + 1 < len(args):
+            opt = args[k + 1]
+        elif a.startswith("-o") and len(a) > 2:
+            opt = a[2:]
+        else:
+            continue
+        m = re.match(r"\s*([A-Za-z]+)\s*(?:=|\s)\s*(.*)", opt, re.S)
+        if not m or m.group(1).lower() not in _SSH_CMD_OPTS:
+            continue
+        key, val = m.group(1).lower(), m.group(2)
+        if val.strip().lower() == "none":
+            continue
+        run_nested(seg, extras, val, depth, ctx, f"ssh {m.group(1)}: ", _SSH_CMD_OPTS[key])
+
+
 def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, ctx: Ctx,
                   extras: list[Segment]) -> list[str] | None:
     """Peel one wrapper layer off. Returns the words still to classify ([] = nothing left)."""
@@ -1629,6 +1687,7 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
         seg_add(seg, w.floor, w.reason + " (interactive shell)")
         return []
     if k == "ssh":
+        _ssh_option_commands(args, seg, depth, ctx, extras)
         rest, _ = _split_opts(args, w.value_opts)
         if len(rest) >= 2:
             info.network = True
@@ -1667,6 +1726,25 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
             rest = rest + [PLACEHOLDER]
         return rest
     if k == "env":
+        split = None
+        for j, a in enumerate(args):
+            if a in ("-S", "--split-string") and j + 1 < len(args):
+                split, tail = args[j + 1], args[j + 2:]
+                break
+            if a.startswith("--split-string="):
+                split, tail = a.partition("=")[2], args[j + 1:]
+                break
+            if a.startswith("-S") and len(a) > 2:
+                split, tail = a[2:], args[j + 1:]
+                break
+            if not a.startswith("-"):
+                break
+        if split is not None:
+            try:
+                return strip_prefix_words(tokenize(split) + tail, seg)
+            except ValueError:
+                seg_add(seg, REVIEW, "env -S string could not be parsed")
+                return []
         rest, _ = _split_opts(args, w.value_opts)
         rest = strip_prefix_words(rest, seg)
         if not rest:
@@ -2239,9 +2317,9 @@ def rule_telnet(args, seg, depth, ctx, extras):
 _SCP_SHORT = {"i": "id", "P": "v", "o": "v", "c": "v", "F": "v", "l": "v", "S": "v", "B": "v", "D": "v", "J": "v",
               "W": "v", "C": "v", "-4": "f", "3": "f", "4": "f", "6": "f", "q": "f", "r": "f", "p": "f", "t": "f",
               "v": "f", "O": "f", "A": "f", "k": "f"}
-_RSYNC_SHORT = {"e": "v", "b": "v?", "M": "v", "f": "v", "A": "f", "X": "f", "I": "f", "n": "f", "z": "f", "v": "f"}
+_RSYNC_SHORT = {"e": "rsh", "b": "v?", "M": "v", "f": "v", "A": "f", "X": "f", "I": "f", "n": "f", "z": "f", "v": "f"}
 _RSYNC_LONG = {"--exclude": "v", "--include": "v", "--filter": "v", "--files-from": "v", "--chmod": "v", "--chown": "v",
-               "--usermap": "v", "--groupmap": "v", "--rsh": "v", "--rsync-path": "v", "--password-file": "id",
+               "--usermap": "v", "--groupmap": "v", "--rsh": "rsh", "--rsync-path": "rpath", "--password-file": "id",
                "--config": "v", "--write-batch": "v", "--only-write-batch": "v", "--read-batch": "v", "--iconv": "v",
                "--max-size": "v", "--min-size": "v", "--skip-compress": "v", "--compress-level": "v", "--out-format": "v",
                "--log-file": "v", "--sockopts": "v", "--timeout": "v", "--contimeout": "v", "--temp-dir": "v",
@@ -2253,6 +2331,10 @@ _RSYNC_LONG = {"--exclude": "v", "--include": "v", "--filter": "v", "--files-fro
 def rule_scp(args, seg, depth, ctx, extras):
     seg.info.network = True
     seg.info.upload = True
+    _ssh_option_commands(args, seg, depth, ctx, extras)
+    prog = _opt_value(args, {"-S"})
+    if prog:
+        run_nested(seg, extras, prog, depth, ctx, "scp -S: ", None if base(prog.split()[0]) == "ssh" else "scp -S runs a program instead of ssh")
     acc = Acc()
     for kind, val in _scan_opts(args, _SCP_SHORT, {"--identity-file": "id", "--port": "v", "--option": "v", "--config": "v", "--jump": "v", "--bind-address": "v", "--cipher": "v", "--ssh-option": "v", "--certificate-file": "id", "--ca": "id"}):
         if kind is None and is_sensitive(val):
@@ -2267,6 +2349,13 @@ def rule_rsync(args, seg, depth, ctx, extras):
     acc = Acc()
     ops: list[str] = []
     for kind, val in _scan_opts(args, _RSYNC_SHORT, _RSYNC_LONG):
+        if kind == "rsh":
+            run_nested(seg, extras, val, depth, ctx, "rsync -e: ",
+                       None if val.split() and base(val.split()[0]) in ("ssh", "rsh", "autossh") else f"rsync -e runs a program instead of ssh ({val[:60]})")
+        elif kind == "rpath":
+            words = [w for w in val.split() if w not in ("sudo", "doas", "-n")]
+            if not (words and base(words[0]) == "rsync" and len(words) == 1):
+                run_nested(seg, extras, val, depth, ctx, "rsync --rsync-path (remote): ", "rsync --rsync-path runs a command on the remote host")
         if kind is None:
             ops.append(val)
             if is_sensitive(val):
@@ -2291,6 +2380,7 @@ def rule_rsync(args, seg, depth, ctx, extras):
 def rule_sftp(args, seg, depth, ctx, extras):
     seg.info.network = True
     seg.info.upload = True
+    _ssh_option_commands(args, seg, depth, ctx, extras)
     acc = Acc()
     for t in operands(args, {"-b", "-P", "-i", "-o", "-R", "-F", "-B", "-D", "-l", "-s"}):
         if is_sensitive(t):
@@ -2319,6 +2409,42 @@ def rule_source(args, seg, depth, ctx, extras):
     return NOT_FLAGGED, []
 
 
+def rule_trap(args, seg, depth, ctx, extras):
+    ops = [a for a in args if a != "--"]
+    if not ops or ops[0] in ("-l", "-p", "-P", "-") or len(ops) < 2:
+        return NOT_FLAGGED, []
+    run_nested(seg, extras, ops[0], depth, ctx, "trap: ")
+    return NOT_FLAGGED, []
+
+
+def rule_alias(args, seg, depth, ctx, extras):
+    for a in args:
+        name, eq, val = a.partition("=")
+        if eq and val.strip():
+            run_nested(seg, extras, val, depth, ctx, f"alias {name}: ")
+    return NOT_FLAGGED, []
+
+
+def rule_zip(args, seg, depth, ctx, extras):
+    for prog in _git_opt_values(args, {"-TT"}, {"--unzip-command"}):
+        run_nested(seg, extras, prog, depth, ctx, "zip -TT: ", "zip -TT runs a command to test the archive")
+    return NOT_FLAGGED, []
+
+
+def rule_vim(args, seg, depth, ctx, extras):
+    cmds = [a[1:] for a in args if a.startswith("+")]
+    cmds += [args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-c", "--cmd")]
+    acc = Acc()
+    for c in cmds:
+        m = re.search(r"(?:^|[|:\s])(?:r(?:ead)?\s*|w(?:rite)?\s*|\d*,?\d*)?!(.*)", c)
+        if m:
+            acc.add(REVIEW, "vim runs a shell command (:!)")
+            _absorb_into(seg, extras, analyze(m.group(1), depth + 1, ctx), "vim :!: ")
+        elif re.search(r"\b(?:system|systemlist|terminal|term|py3?|python3?|lua|perl|ruby)\b", c):
+            acc.add(REVIEW, "vim command runs code")
+    return acc.result()
+
+
 def rule_export(args, seg, depth, ctx, extras):
     acc = Acc()
     ops = operands(args, {"-n", "-f", "-p"})
@@ -2326,12 +2452,14 @@ def rule_export(args, seg, depth, ctx, extras):
         seg.info.secret = True
         acc.add(REVIEW, "prints the environment (may expose secrets)")
     for a in args:
+        if _BASH_FUNC_RE.match(a):
+            acc.add(REVIEW, "exports a bash function through the environment (BASH_FUNC_*)")
+            continue
         m = _ASSIGN_RE.match(a)
         if m:
-            if HIST_ENV_RE.match(m.group(1)):
-                acc.add(REVIEW, f"sets {m.group(1)} (disables shell history)")
-            elif m.group(1) in SENSITIVE_ENV:
-                acc.add(REVIEW, f"overrides {m.group(1)} (code injection vector)")
+            hit = env_assign_sev(m.group(1), a[m.end():])
+            if hit:
+                acc.add(*hit)
             elif re.search(r"SECRET|TOKEN|PASSW|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL", m.group(1), re.I):
                 seg.info.secret = True
                 acc.add(REVIEW, f"exports a secret-looking variable ({m.group(1)})")
@@ -2461,8 +2589,41 @@ def rule_crontab(args, seg, depth, ctx, extras):
     return NOT_FLAGGED, []
 
 
+_COMPRESSORS = {"gzip", "pigz", "bzip2", "pbzip2", "lbzip2", "xz", "pixz", "zstd", "pzstd", "lz4", "lzip", "plzip",
+                "lzop", "lzma", "brotli", "compress", "gunzip", "unzstd", "unxz"}
+
+
+def _tar_exec_opts(args):
+    """(option, command) pairs for tar options that run a program."""
+    i, n = 0, len(args)
+    while i < n:
+        a = args[i]
+        name, eq, val = a.partition("=")
+        if name in ("--to-command", "--use-compress-program", "--rsh-command", "--info-script", "--new-volume-script",
+                    "--checkpoint-action"):
+            if not eq:
+                val = args[i + 1] if i + 1 < n else ""
+                i += 1
+            if name == "--checkpoint-action":
+                m = re.match(r"(?:exec|sh)=(.*)", val, re.S)
+                if m:
+                    yield name, m.group(1)
+            else:
+                yield name, val
+        elif a.startswith("-") and not a.startswith("--") and len(a) > 1 and a[1:2] in ("I", "F"):
+            yield f"-{a[1]}", a[2:] or (args[i + 1] if i + 1 < n else "")
+            if not a[2:]:
+                i += 1
+        i += 1
+
+
 def rule_tar(args, seg, depth, ctx, extras):
     acc = Acc()
+    for opt, prog in _tar_exec_opts(args):
+        words = prog.split()
+        benign = opt in ("-I", "--use-compress-program") and words and base(words[0]) in _COMPRESSORS
+        run_nested(seg, extras, prog, depth, ctx, f"tar {opt}: ",
+                   None if benign else f"tar {opt} runs a command ({prog[:60]})")
     f = _opt_value(args, {"-f", "--file"})
     creating = has_opt(args, "c", "--create", "r", "--append", "u", "--update", "A", "--catenate", "--concatenate")
     extracting = has_opt(args, "x", "--extract", "--get")
@@ -2515,23 +2676,97 @@ def rule_7z(args, seg, depth, ctx, extras):
 _GIT_FILE_RE = re.compile(r"\.(?:py|js|mjs|ts|tsx|jsx|txt|md|json|ya?ml|go|rs|c|cc|cpp|h|hpp|java|kt|rb|sh|lock|toml|cfg|ini|xml|html|css|scss|sql|php|lua|vim|tf|hcl|proto|gradle|properties|mod|sum|env|dockerfile|gitignore|editorconfig|csv|log|conf|service|socket|timer|yaml|yml|snap|asm|s|S|bat|ps1|tex|rst)$|[*?]", re.I)
 
 
+_GIT_CMD_KEYS = ("core.sshcommand", "core.gitproxy", "core.pager", "core.editor", "core.askpass", "core.fsmonitor",
+                 "core.alternaterefscommand", "sequence.editor", "diff.external", "gpg.program", "gpg.ssh.program",
+                 "gpg.x509.program", "gpg.openpgp.program", "uploadpack.packobjectshook", "pager.", "web.browser")
+_GIT_CMD_KEY_RE = re.compile(r"^(?:filter\.[^.]+\.(?:clean|smudge|process)|diff\.[^.]+\.(?:textconv|command)|"
+                             r"merge\.[^.]+\.driver|credential\.(?:[^=]+\.)?helper|difftool\.[^.]+\.cmd|"
+                             r"mergetool\.[^.]+\.cmd|browser\.[^.]+\.cmd|man\.[^.]+\.cmd)$")
+_GIT_REDIRECT_KEYS = ("url.", "http.proxy", "https.proxy", "protocol.", "http.sslverify", "http.sslcainfo",
+                      "sendemail.", "imap.", "credential.", "core.hookspath", "include.path", "includeif.",
+                      "safe.directory", "core.worktree")
+_GIT_BENIGN_PROGS = {"", "true", "false", ":", "cat", "less", "more", "delta", "diff-so-fancy", "vim", "vi", "nvim",
+                     "nano", "emacs", "code", "subl", "ssh", "gpg", "gpg2", "ssh-keygen", "cache", "store", "osxkeychain",
+                     "manager", "manager-core", "libsecret"}
+
+
+def _git_config_kv(key: str, val: str, acc: Acc, seg: Segment, extras, depth: int, ctx: Ctx) -> None:
+    """One git config assignment (git config K V, git -c K=V, clone -c K=V)."""
+    low = key.lower()
+    if low.startswith("alias."):
+        if val.startswith("!"):
+            acc.add(REVIEW, "defines a git alias that runs a shell command")
+            _absorb_into(seg, extras, analyze(val[1:], depth + 1, ctx), "git alias: ")
+        return
+    if low.startswith(_GIT_CMD_KEYS) or _GIT_CMD_KEY_RE.match(low):
+        prog = val[1:] if val.startswith("!") else val
+        first = base(prog.split()[0]) if prog.split() else ""
+        if low == "core.fsmonitor" and val.lower() in ("true", "false", "0", "1"):
+            return
+        if first not in _GIT_BENIGN_PROGS or val.startswith("!") or len(prog.split()) > 3:
+            acc.add(REVIEW, f"changes git configuration that runs a command ({key})")
+            if val.startswith("!") or not low.startswith("credential."):
+                _absorb_into(seg, extras, analyze(prog, depth + 1, ctx), f"git {key}: ")
+        if not low.startswith("credential."):
+            return
+    if low.startswith(_GIT_REDIRECT_KEYS):
+        acc.add(REVIEW, f"changes git configuration that can run commands or redirect credentials ({key})")
+
+
+def _git_opt_values(args: list[str], short: set[str], long: set[str]) -> list[str]:
+    vals = []
+    for k, a in enumerate(args):
+        if a == "--":
+            break
+        name, eq, val = a.partition("=")
+        if a in short or (name in long and not eq):
+            if k + 1 < len(args):
+                vals.append(args[k + 1])
+        elif name in long and eq:
+            vals.append(val)
+        elif not a.startswith("--") and any(a.startswith(sh) and len(a) > len(sh) for sh in short):
+            vals.append(a[2:])
+    return vals
+
+
 def rule_git(args, seg, depth, ctx, extras):
     acc = Acc()
     rest, _ = _split_opts(args, {"-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "-c",
                                  "--config-env", "--super-prefix", "--attr-source", "--bundle-uri"})
+    for kv in _git_opt_values(args[:len(args) - len(rest)], {"-c"}, {"--config-env"}):
+        key, _, val = kv.partition("=")
+        _git_config_kv(key, val, acc, seg, extras, depth, ctx)
+    if any(a.startswith("--exec-path=") or a == "--exec-path" and k + 1 < len(args) and not args[k + 1].startswith("-")
+           for k, a in enumerate(args[:len(args) - len(rest)])):
+        acc.add(REVIEW, "git --exec-path replaces git's own programs")
     sub = rest[0] if rest else ""
     sargs = rest[1:]
     ops = operands(sargs)
+    if sub in ("clone", "submodule"):
+        for kv in _git_opt_values(sargs, {"-c"}, {"--config"}):
+            key, _, val = kv.partition("=")
+            _git_config_kv(key, val, acc, seg, extras, depth, ctx)
+    upload = {"clone": ({"-u"}, {"--upload-pack"}), "fetch": (set(), {"--upload-pack"}), "pull": (set(), {"--upload-pack"}),
+              "ls-remote": (set(), {"--upload-pack"}), "archive": (set(), {"--exec"}),
+              "push": (set(), {"--receive-pack", "--exec"}), "send-pack": (set(), {"--receive-pack", "--exec"})}.get(sub)
+    if upload:
+        for prog in _git_opt_values(sargs, *upload):
+            run_nested(seg, extras, prog, depth, ctx, f"git {sub}: ", f"git {sub} runs a custom remote program ({prog[:60]})")
     if sub == "config":
         for k, a in enumerate(sargs):
-            if a.startswith("alias.") and k + 1 < len(sargs) and sargs[k + 1].startswith("!"):
-                acc.add(REVIEW, "defines a git alias that runs a shell command")
-                _absorb_into(seg, extras, analyze(sargs[k + 1][1:], depth + 1, ctx), "git alias: ")
-            if a.startswith(("core.sshCommand", "core.gitProxy", "credential.helper", "core.hooksPath",
-                             "core.fsmonitor", "core.pager", "core.editor", "core.askPass",
-                             "core.alternateRefsCommand", "url.", "http.proxy", "protocol.", "diff.external",
-                             "filter.", "sendemail.", "imap.", "credential.", "http.sslVerify", "http.sslCAInfo")):
-                acc.add(REVIEW, f"changes git configuration that can run commands or redirect credentials ({a})")
+            if a.startswith("-") or a in ("set", "unset", "get", "list", "edit", "rename-section", "remove-section"):
+                continue
+            if "." in a:
+                _git_config_kv(a, sargs[k + 1] if k + 1 < len(sargs) else "", acc, seg, extras, depth, ctx)
+                break
+    elif sub == "rebase":
+        for prog in _git_opt_values(sargs, {"-x"}, {"--exec"}):
+            run_nested(seg, extras, prog, depth, ctx, "git rebase --exec: ", "git rebase --exec runs a command after each commit")
+    elif sub in ("difftool", "mergetool"):
+        for prog in _git_opt_values(sargs, {"-x"}, {"--extcmd"}):
+            run_nested(seg, extras, prog, depth, ctx, f"git {sub} --extcmd: ", f"git {sub} --extcmd runs a command")
+    elif sub == "bisect" and sargs[:1] == ["run"] and len(sargs) > 1:
+        run_nested(seg, extras, shlex.join(sargs[1:]), depth, ctx, "git bisect run: ")
     elif sub == "push":
         if has_opt(sargs, "f", "d", "D") or "--force" in sargs or "--delete" in sargs or "--mirror" in sargs \
                 or any(a.startswith(("+", ":")) for a in ops):
@@ -2570,6 +2805,10 @@ def rule_git(args, seg, depth, ctx, extras):
     elif sub == "submodule":
         if "deinit" in sargs:
             acc.add(REVIEW, "uninitializes submodules (removes their working trees)")
+        if "foreach" in sargs:
+            payload = [x for x in sargs[sargs.index("foreach") + 1:] if x not in ("--recursive", "-q", "--quiet")]
+            run_nested(seg, extras, " ".join(payload), depth, ctx, "git submodule foreach: ",
+                       "git submodule foreach runs a command in every submodule")
     elif sub == "credential":
         if "fill" in sargs:
             seg.info.secret = True
@@ -4076,6 +4315,10 @@ def rule_tmux(args, seg, depth, ctx, extras, cmd):
 
 
 # ------------------------------------------------------------- inline tools
+_SED_ADDR = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/[IM]*)"
+_SED_E_RE = re.compile(r"(?:^|[;\n{}])\s*(?:" + _SED_ADDR + r"(?:\s*,\s*" + _SED_ADDR + r")?)?\s*!?\s*e(?:[ \t]+([^;\n}]*))?(?=$|[;\n}])")
+
+
 def rule_sed(args, seg, depth, ctx, extras):
     acc = Acc()
     inplace = has_opt(args, "i", "--in-place", "--follow-symlinks")
@@ -4123,7 +4366,12 @@ def rule_sed(args, seg, depth, ctx, extras):
             acc.add(REVIEW, f"reads sensitive file {f}")
         elif is_block_device(f):
             acc.add(REVIEW, f"reads raw block device {f}")
+    sandbox = "--sandbox" in args
     for sc in scripts:
+        if not sandbox:
+            for m in _SED_E_RE.finditer(sc):
+                run_nested(seg, extras, (m.group(1) or "").strip(), depth, ctx, "sed e: ",
+                           "sed e command runs a shell command")
         for m in re.finditer(r"s([^\w\s])(?:(?!\1).)*\1(?:(?!\1).)*\1([a-zA-Z]*)", sc):
             if "e" in m.group(2):
                 acc.add(REVIEW, "sed executes the replacement as a shell command")
@@ -4146,10 +4394,20 @@ def rule_awk(args, seg, depth, ctx, extras):
             acc.add(REVIEW, "awk program from a world-writable directory")
     else:
         prog = ops[0] if ops else ""
-        m = re.search(r"\bsystem\s*\(\s*(?:\"([^\"]*)\"|'([^']*)')", prog)
-        if m:
-            acc.add(REVIEW, "awk program runs a shell command")
-            _absorb_into(seg, extras, analyze(m.group(1) or m.group(2) or "", depth + 1, ctx), "awk system(): ")
+        for m in re.finditer(r"\bsystem\s*\(\s*(?:\"([^\"]*)\"\s*\)|'([^']*)'\s*\))?", prog):
+            if m.group(1) is None and m.group(2) is None:
+                acc.add(REVIEW, "awk program runs a shell command built at runtime (system())")
+            else:
+                acc.add(REVIEW, "awk program runs a shell command")
+                _absorb_into(seg, extras, analyze(m.group(1) or m.group(2) or "", depth + 1, ctx), "awk system(): ")
+        for m in re.finditer(r"\|&?\s*\"([^\"]+)\"", prog):          # print ... | "cmd"  /  "cmd" | getline
+            _absorb_into(seg, extras, analyze(m.group(1), depth + 1, ctx), "awk pipe: ")
+        for m in re.finditer(r"\"([^\"]+)\"\s*\|\s*getline", prog):
+            _absorb_into(seg, extras, analyze(m.group(1), depth + 1, ctx), "awk getline: ")
+        if "/inet/" in prog or "/inet4/" in prog or "/inet6/" in prog:
+            seg.info.network = seg.info.netcat = seg.info.upload = True
+            acc.add(RISKY if re.search(r"\|&|system|getline", prog) else REVIEW,
+                    "gawk /inet network socket (reverse shell pattern)")
         if re.search(r"\|\s*\"[/\w]*(?:ba|z|da|k)?sh\"|\"&?/bin/(?:ba|z|da|k)?sh\"|getline[^\n]*\|\s*\"|@load\s+\"inplace", prog):
             acc.add(REVIEW, "awk program pipes into a shell / writes files in place")
         if is_sensitive(prog):
@@ -4507,6 +4765,10 @@ _reg(("rsync",), rule_rsync)
 _reg(("sftp",), rule_sftp)
 _reg(("source", "."), rule_source)
 _reg(("export",), rule_export)
+_reg(("trap",), rule_trap)
+_reg(("alias",), rule_alias)
+_reg(("zip",), rule_zip)
+_reg(("vim", "vi", "nvim", "view", "vimdiff", "ex", "gvim"), rule_vim)
 _reg(("unset",), rule_unset)
 _reg(("set",), rule_set)
 _reg(("shopt",), rule_shopt)
