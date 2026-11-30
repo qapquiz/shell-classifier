@@ -1424,6 +1424,25 @@ def inline_code_sev(code: str, ctx: Ctx) -> tuple[str, list[str]]:
     return acc.result()
 
 
+_ATTACHED_OPTS = {"perl": "IMmxC0lDFid", "ruby": "IrCEFKxi0W", "lua": "l"}
+_PWSH_INLINE = {"-command", "-c", "-cmd"}
+_PWSH_FILE = {"-file", "-f"}
+_PWSH_ENCODED = {"-encodedcommand", "-enc", "-e", "-ec", "-encodedarguments", "-ea"}
+_PWSH_VALUE = {"-executionpolicy", "-ex", "-ep", "-workingdirectory", "-wd", "-custompipename", "-inputformat", "-inp",
+               "-if", "-outputformat", "-o", "-of", "-version", "-v", "-configurationname", "-config", "-settingsfile",
+               "-windowstyle", "-w", "-psconsolefile"}
+def _perl_flags(args: list[str]) -> set[str]:
+    """perl switch letters, stopping at a letter whose value is attached (-MData::Dumper is not -p/-i)."""
+    out: set[str] = set()
+    for a in args:
+        if a.startswith("-") and not a.startswith("--") and len(a) > 1:
+            for ch in a[1:]:
+                out.add(ch)
+                if ch in _ATTACHED_OPTS["perl"] or ch in "eE":
+                    break
+    return out
+
+
 _STDIN_CODE_RE = re.compile(r"""^\s*(?:eval\s+)?["']?(?:\{\}|\$[@*0-9]|\$\{[@*0-9]\}|__SUBST__)?["']?\s*$""")
 
 
@@ -1434,6 +1453,9 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
     inline_flags = set(w.inline)
     inline_chars = {f[1:] for f in inline_flags if len(f) == 2}
     value_short = {v[1:] for v in w.value_opts if len(v) == 2}
+    attached_chars = _ATTACHED_OPTS.get(cmd, "")   # letters whose value is the rest of the cluster
+    is_python = cmd.startswith(("python", "pypy"))
+    pwsh = cmd in ("pwsh", "powershell")
     script = inline = module = None
     encoded = stdin_flag = False
     seg.interp = cmd
@@ -1469,36 +1491,61 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
             if name in ("--encodedcommand", "--encodedarguments", "-enc", "--enc"):
                 encoded = True
                 break
-            i += 1
+            i += 2 if (name in w.value_opts and not eq) else 1
             continue
         if a.startswith("+") and len(a) > 1 and cmd in SHELLS:     # bash +x / +o pipefail
             i += 2 if a in ("+o", "+O") else 1
             continue
+        if a == "-f" and cmd in ("php", "expect"):
+            script = args[i + 1] if i + 1 < n else None
+            break
+        if pwsh and a.startswith("-") and len(a) > 1:           # pwsh options are whole words, any case
+            low = a.lower()
+            if low in _PWSH_INLINE:
+                inline = args[i + 1] if i + 1 < n else ""
+                rest_at = i + 2
+                break
+            if low in _PWSH_FILE:
+                script = args[i + 1] if i + 1 < n else None
+                break
+            if low in _PWSH_ENCODED or low.startswith(("-enc", "-encodedc")):
+                encoded = True
+                break
+            i += 2 if low in _PWSH_VALUE else 1
+            continue
         if a.startswith("-") and len(a) > 1:
-            hit = next((k for k, ch in enumerate(a[1:], 1) if ch in inline_chars), None)
-            if hit is not None:
-                inline = a[hit + 1:] or (args[i + 1] if i + 1 < n else "")
-                rest_at = i + 1 if a[hit + 1:] else i + 2
-                if not a[hit + 1:] and inline == "--" and w.kind == "shell":
+            # scan the cluster: the first inline-code, module or value-taking letter decides
+            kind = None
+            k = 1
+            while k < len(a):
+                ch = a[k]
+                if ch in inline_chars:
+                    kind = "inline"
+                    break
+                if is_python and ch == "m":
+                    kind = "module"
+                    break
+                if ch in attached_chars or ch in value_short:
+                    kind = "value"
+                    break
+                k += 1
+            if kind == "inline":
+                inline = a[k + 1:] or (args[i + 1] if i + 1 < n else "")
+                rest_at = i + 1 if a[k + 1:] else i + 2
+                if not a[k + 1:] and inline == "--" and w.kind == "shell":
                     inline = args[i + 2] if i + 2 < n else ""
                     rest_at = i + 3
                 break
-            if cmd.startswith("python") and "m" in a[1:]:
-                k = a.index("m", 1)
+            if kind == "module":
                 module = a[k + 1:] or (args[i + 1] if i + 1 < n else "")
                 after = args[(i + 1) if a[k + 1:] else (i + 2):]
                 break
-            if cmd.startswith("pwsh") or cmd == "powershell":
-                if "e" in a[1:] and a.strip("-") in ("e", "enc", "ea"):
-                    encoded = True
-                    break
-                if a.strip("-") in ("f", "file"):
-                    script = args[i + 1] if i + 1 < n else None
-                    break
-            if "s" in a[1:] and cmd in SHELLS:
+            if cmd in SHELLS and "s" in a[1:k]:
                 stdin_flag = True
-            hit = next((k for k, ch in enumerate(a[1:], 1) if ch in value_short), None)
-            i += 1 if (hit is not None and hit < len(a) - 1) else (2 if hit is not None else 1)
+            if kind == "value" and k == len(a) - 1 and a[k] in value_short:
+                i += 2                         # value is the next word (-W ignore, -I dir)
+            else:
+                i += 1                         # flags only, or an attached value (-Mstrict, -i.bak)
             continue
         if stdin_flag:               # sh -s arg...: positionals are arguments to the stdin script
             break
@@ -1514,7 +1561,7 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
         if w.kind == "shell":
             _absorb_into(seg, extras, analyze(inline, depth + 1, ctx), f"{cmd} -c: ")
             return []
-        if cmd == "perl" and ("i" in flag_chars(args) or "p" in flag_chars(args)):
+        if cmd == "perl" and _perl_flags(args[:rest_at]) & {"i", "p"}:
             for f in args[rest_at:]:
                 if not f.startswith("-"):
                     s2, why = write_target_sev(f)
@@ -1523,6 +1570,8 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
                 if re.search(pattern, inline):
                     seg_add(seg, RISKY, why)
                     break
+            if re.search(r"\b(?:system|exec|qx|open|unlink|rmdir|eval|fork|socket)\b|`", inline):
+                seg_add(seg, REVIEW, "perl -p/-i code runs commands or opens files")
             return []
         v, why = inline_code_sev(inline, ctx)
         seg_add(seg, v, why)
@@ -1840,17 +1889,17 @@ for _s in SHELLS:
 for _p in ("python", "python3", "python2", "pypy", "pypy3"):
     WRAPPERS[_p] = W("interp", value_opts=frozenset({"-W", "-X", "--check-hash-based-pycs", "--warn"}), inline=("-c",))
 WRAPPERS.update({
-    "perl": W("interp", value_opts=frozenset({"-I", "-M", "-m", "-C", "-D", "-E", "-0", "-i", "-l", "-a", "-F", "-s", "-S", "-u", "-U", "-T", "-t", "-d", "-w", "-W", "-X", "-c", "-n", "-p", "-v"}), inline=("-e",)),
-    "ruby": W("interp", value_opts=frozenset({"-I", "-r", "-C", "-F", "-K", "-E", "--require", "--include", "--encoding", "--debug", "-i", "-n", "-p", "-a", "-l", "-s", "-x", "-y", "-0", "-c", "-w", "-W", "-d", "-T", "-U", "-v"}), inline=("-e",)),
-    "node": W("interp", value_opts=frozenset({"-r", "--require", "--max-old-space-size", "--stack-trace-limit", "--inspect", "--inspect-brk", "--conditions", "--openssl-config", "--use-largepages", "--snapshot-blob", "--build-snapshot", "--completion-bash", "--redirect-warnings", "--report-include", "--report-exclude", "--report-directory", "--report-filename", "--heapsnapshot-signal", "--diagnostic-dir", "--tls-keylog", "--experimental-loader", "--import", "--experimental-default-type", "--frozen-intrinsics", "--localstorage-file"}), inline=("-e", "-p", "--eval", "--print")),
-    "nodejs": None, "bun": W("interp", value_opts=frozenset({"-e", "--inspect", "--inspect-wait", "--inspect-brk", "--hot", "--watch", "--smol", "--compile", "--bunfile", "--env-file", "-c", "--cwd", "--install", "--no-install", "--silent", "--print", "-p"}), inline=("-e", "--eval", "--print")),
-    "php": W("interp", value_opts=frozenset({"-c", "-d", "-z", "-t", "--define", "--ini", "--rfc2616-headers", "-f", "--file"}), inline=("-r",)),
-    "lua": W("interp", value_opts=frozenset({"-E", "-l", "--require", "-i", "-v", "-w", "-e"}), inline=("-e",)),
+    "perl": W("interp", value_opts=frozenset({"-I"}), inline=("-e", "-E")),
+    "ruby": W("interp", value_opts=frozenset({"-I", "-r", "-C", "-E", "--require", "--include", "--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable", "--dump"}), inline=("-e",)),
+    "node": W("interp", value_opts=frozenset({"-r", "--require", "--conditions", "-C", "--import", "--experimental-loader", "--loader", "--snapshot-blob", "--input-type", "--env-file", "--title", "--report-directory", "--report-filename", "--diagnostic-dir", "--redirect-warnings", "--tls-keylog", "--openssl-config", "--localstorage-file", "--experimental-default-type", "--heapsnapshot-signal", "--watch-path", "--test-reporter", "--test-reporter-destination", "--test-name-pattern"}), inline=("-e", "-p", "--eval", "--print")),
+    "nodejs": None, "bun": W("interp", value_opts=frozenset({"--env-file", "--cwd", "-c", "--config", "--preload", "-r", "--require", "--define", "-d", "--loader", "-l", "--tsconfig-override", "--conditions", "--main-fields", "--extension-order", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--port"}), inline=("-e", "--eval", "--print", "-p")),
+    "php": W("interp", value_opts=frozenset({"-c", "-d", "-z", "-t", "--define", "--php-ini", "--zend-extension"}), inline=("-r",)),
+    "lua": W("interp", value_opts=frozenset({"-l"}), inline=("-e",)),
     "luajit": None,
-    "Rscript": W("interp", value_opts=frozenset({"--default-packages", "--max-vsize", "--max-nsize", "--min-vsize", "--min-nsize", "--ppsize", "--args", "--vanilla", "--no-save", "--no-restore", "--no-environ", "--no-site-file", "--no-init-file", "--no-readline", "--save", "--restore", "--quiet", "--slave", "--interactive", "--verbose", "-e"}), inline=("-e",)),
+    "Rscript": W("interp", inline=("-e",)),
     "tclsh": W("interp"), "wish": W("interp", value_opts=frozenset({"-file", "-encoding", "-name", "-display", "-geometry", "-colormap", "-visual", "-use"})),
-    "expect": W("interp", value_opts=frozenset({"-f", "-d", "-D", "-i", "-n", "-N", "-q", "-v", "-b", "-h", "-"}), inline=("-c",)),
-    "powershell": W("interp", value_opts=frozenset({"-ExecutionPolicy", "-ex", "-ep", "-WorkingDirectory", "-wd", "-CustomPipeName", "-InputFormat", "-inp", "-if", "-OutputFormat", "-o", "-of", "-Version", "-v", "-ConfigurationName", "-SettingsFile", "-WindowStyle", "-w", "-Command", "-c", "-File", "-f", "-EncodedCommand", "-enc", "-e", "-EncodedArguments", "-encodedarguments", "-ea", "-SSHServerMode", "-sshs", "-SubscriptionId", "-sid", "-Authentication", "-AuthenticationMethod", "-am", "-DomainName", "-dn", "-CertificateThumbprint", "-cert", "-CertificatePassword", "-Port", "-Username", "-user", "-HostName"}), inline=("-Command", "-c")),
+    "expect": W("interp", value_opts=frozenset({"-D"}), inline=("-c",)),
+    "powershell": W("interp", inline=("-Command", "-c")),
     "pwsh": None,
 })
 WRAPPERS["luajit"] = WRAPPERS["lua"]
@@ -2697,22 +2746,20 @@ def rule_docker(args, seg, depth, ctx, extras, cmd="docker"):
 
 
 _KUBECTL_OPTS = frozenset({"--kubeconfig", "--context", "--namespace", "-n", "--server", "-s", "--token", "--as",
-    "--as-group", "--user", "--cluster", "--certificate-authority", "--client-certificate", "--client-key",
-    "--field-selector", "-l", "--selector", "--output", "-o", "--request-timeout", "--v", "--cache-dir",
-    "--grace-period", "--timeout", "--from", "--image", "--command", "--restart", "--overrides", "--filename", "-f",
-    "--type", "--resource-version", "--sort-by", "--template", "--raw", "--pod-running-timeout", "--local",
-    "--retries", "--retry-period", "--address", "--port", "--agent", "--username", "--password", "--digest",
-    "--purpose", "--groups", "--signer-name", "--duration", "--yes", "--docker", "--source", "--target",
-    "--summary", "--all", "--dry-run", "--cascade", "--wait", "--force", "--now", "--ignore-not-found",
-    "--overwrite", "--save-config", "--record", "--revision", "--limits", "--requests", "--replicas", "--scale",
-    "--current-replicas", "--resource-version", "--containers", "--env", "--annotations", "--labels", "--sockets",
-    "--tty", "--stdin", "--quiet", "--no-headers", "--allow-missing-template-keys", "--namespace", "--decode",
-    "--hash", "--show-managed-fields", "--show-kind", "--show-labels", "--watch", "--watch-only", "-w", "--max-uva",
-    "--undo", "--to-revision", "--timeout", "--insecure-skip-tls-verify", "--tls-server-name", "--disable-compression", "--match-server-version", "--kustomize", "-k", "--edit", "--patch", "-p", "--subresource", "--experimental-validate-server-side", "--validate", "--openapi-patch", "--apply", "--prune", "--prune-whitelist", "--overwrite", "--recursive", "-R", "--short", "--server-print", "--chunk-size", "--flatten", "--output-yaml", "--identities", "--bound-object-kind", "--bound-object-name", "--bind", "--signer-name", "--custom-resource-version", "--status", "--delete-emptykey", "--append", "--list", "--binary", "--stdin", "--reannounce", "--after", "--count", "--since", "--follow", "--previous", "--prefix", "--container", "-c", "--timestamps", "--tail", "--limit-bytes", "--ignore-log-errors", "--max-log-requests", "--pod-log-limit", "--insecure", "--proxy", "--api-prefix", "--accept-hosts", "--address", "--port", "--unix-socket-u", "--disable-filter", "--log_file", "--log_file_max_size", "--one_output", "--skip_headers", "--skip_log_headers", "--add_dir_header", "--alsologtostderr", "--logtostderr", "--log_backtrace_at", "--log_dir", "--logflush Frequency", "--stderrthreshold", "--vmodule", "--warning-as-error", "--kubeconfig", "--master", "--alsologtostderr"})
+    "--as-group", "--as-uid", "--user", "--cluster", "--certificate-authority", "--client-certificate", "--client-key",
+    "--request-timeout", "--tls-server-name", "--cache-dir", "--username", "--password", "--profile",
+    "--profile-output", "-v", "--v", "--vmodule", "--log-dir", "--log-file", "--log-file-max-size",
+    "--log-flush-frequency", "--stderrthreshold", "--kuberc"})
+_KUBECTL_SUBS = {"create", "expose", "run", "set", "explain", "get", "edit", "delete", "rollout", "scale", "autoscale",
+                 "certificate", "certificates", "cluster-info", "top", "cordon", "uncordon", "drain", "taint", "describe",
+                 "logs", "attach", "exec", "port-forward", "proxy", "cp", "auth", "debug", "events", "diff", "apply",
+                 "patch", "replace", "wait", "kustomize", "label", "annotate", "completion", "alpha", "api-resources",
+                 "api-versions", "config", "plugin", "version"}
 
 
 def rule_kubectl(args, seg, depth, ctx, extras, cmd="kubectl"):
     rest, _ = _split_opts(args, _KUBECTL_OPTS)
+    rest = rest[next((k for k, r in enumerate(rest) if r in _KUBECTL_SUBS), 0):]
     sub = rest[0] if rest else ""
     sargs = rest[1:]
     if sub == "delete":
@@ -2742,8 +2789,17 @@ def rule_kubectl(args, seg, depth, ctx, extras, cmd="kubectl"):
     return NOT_FLAGGED, []
 
 
+_HELM_SUBS = {"completion", "create", "dependency", "dep", "env", "get", "help", "history", "install", "lint", "list",
+              "ls", "package", "plugin", "pull", "push", "registry", "repo", "rollback", "search", "show", "status",
+              "template", "test", "uninstall", "delete", "upgrade", "verify", "version"}
+
+
 def rule_helm(args, seg, depth, ctx, extras):
-    rest, _ = _split_opts(args, {"--namespace", "-n", "--kubeconfig", "--kube-context", "--kube-apiserver", "--kube-as-group", "--kube-as-user", "--kube-token", "--kube-ca-file", "--registry-config", "--repository-cache", "--repository-config", "--username", "--password", "--version", "--generate-name", "--name-template", "--set", "--set-string", "--set-file", "--values", "-f", "--string", "--timeout", "--wait", "--history-max", "--atomic", "--cleanup-on-fail", "--force", "--reset-values", "--reuse-values", "--render-subchart-notes", "--description", "--dependencies", "--verify", "--keyring", "--skip-crds", "--take-ownership", "--create-namespace", "--post-renderer", "--post-renderer-args", "--dry-run", "--output", "-o", "--debug", "--quiet", "-q", "--burst-limit", "--kube-apiserver", "--registry-config", "--plain-http"})
+    rest, _ = _split_opts(args, {"--namespace", "-n", "--kubeconfig", "--kube-context", "--kube-apiserver",
+                                 "--kube-as-group", "--kube-as-user", "--kube-token", "--kube-ca-file",
+                                 "--kube-tls-server-name", "--registry-config", "--repository-cache",
+                                 "--repository-config", "--burst-limit", "--qps", "--content-cache"})
+    rest = rest[next((k for k, r in enumerate(rest) if r in _HELM_SUBS), 0):]
     sub = rest[0] if rest else ""
     if sub in ("uninstall", "delete", "rollback", "install", "upgrade"):
         return REVIEW, [f"helm {sub} changes what is deployed"]
@@ -2834,8 +2890,8 @@ def rule_aws(args, seg, depth, ctx, extras):
     seg.info.network = True
     ops = operands(args, {"--region", "--profile", "--endpoint-url", "--output", "--query", "--cli-input-json",
                           "--cli-input-yaml", "--cli-read-timeout", "--cli-connect-timeout", "--ca-bundle",
-                          "--page-size", "--max-items", "--starting-token", "--filter", "--no-verify-ssl",
-                          "--no-cli-pager", "--no-page-size", "--debug", "--debug"})
+                          "--page-size", "--max-items", "--starting-token", "--filter", "--color",
+                          "--cli-binary-format"})
     svc = ops[0] if ops else ""
     op = ops[1] if len(ops) > 1 else ""
     acc = Acc()
@@ -2857,10 +2913,12 @@ def rule_aws(args, seg, depth, ctx, extras):
             acc.add(RISKY, f"uploads sensitive file {o}")
         if is_block_device(o):
             acc.add(RISKY, f"uploads raw block device {o}")
-    if op in ("terminate-instances", "stop-instances", "deregister-image", "schedule-key-deletion", "rb",
-              "purge-queue", "cancel-spot-fleet-requests", "purge", "delete-*") or op.startswith(("delete-", "purge")) \
+    destructive = next((o for o in ops[:4] if o in ("terminate-instances", "stop-instances", "deregister-image",
+                                                     "schedule-key-deletion", "purge-queue", "cancel-spot-fleet-requests")
+                        or re.fullmatch(r"(?:delete|purge|terminate|deregister|remove|destroy)-[a-z0-9-]+", o)), None)
+    if destructive or op in ("rb", "purge") \
             or (svc == "s3" and op == "rm" and ("--recursive" in args or "-r" in args)):
-        acc.add(RISKY, f"aws {svc} {op}: destructive operation")
+        acc.add(RISKY, f"aws {svc} {destructive or op}: destructive operation")
     elif op.startswith(("modify-", "update-", "put-", "detach-", "disassociate-", "revoke-", "enable-", "disable-",
                         "replace-", "cancel-", "reboot-instances", "start-session", "send-command", "import-",
                         "register-", "associate-", "attach-", "authorize-", "scale-", "set-", "reset-", "add-",
