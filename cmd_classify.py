@@ -1328,6 +1328,32 @@ def _rule_lookup(cmd: str):
 _DEVICE_CHECK_TOO = {"zip", "vim", "vi", "nvim"}   # have a rule, still get the raw block device check
 
 
+# commands that take other command names as data (docs, search, process lookup), never as something to run
+_NO_SNIFF = {"man", "info", "tldr", "whatis", "apropos", "help", "which", "whereis", "type", "hash", "pgrep", "pidof",
+             "ps", "apt-cache", "apt-file", "dpkg-query", "compgen", "complete", "grep", "egrep", "fgrep", "zgrep", "rg",
+             "ag", "ack", "locate", "plocate", "fd", "fzf", "strings", "ldd", "nm", "objdump", "readelf", "printf",
+             "echo", "cat", "less", "more", "head", "tail", "jq", "yq", "git", "sha256sum", "md5sum", "cmp", "diff"}
+
+
+def _sniff_unknown(seg: Segment, cmd: str, words: list[str], depth: int, ctx: Ctx) -> None:
+    """An unknown command that may be a wrapper: if a later word is a known command, judge that tail too
+    (capped at REVIEW, since we do not know the wrapper really runs it)."""
+    for k in range(1, len(words) - 1):
+        w = words[k]
+        if w.startswith("-") or "=" in w:
+            continue
+        b = base(w)
+        if b in RULES or b in WRAPPERS or _alias(b) in RULES or _alias(b) in WRAPPERS:
+            if depth + 1 > MAX_DEPTH:
+                return
+            s2, ex2 = classify_segment(words[k:], depth + 1, ctx)
+            worst = max([s2] + ex2, key=lambda x: SEV[x.verdict])
+            if worst.verdict != NOT_FLAGGED:
+                why = worst.reasons[0] if worst.reasons else worst.verdict
+                seg_add(seg, REVIEW, f"{cmd} is not known to the classifier and may run `{shlex.join(words[k:])[:60]}` ({why})")
+        return
+
+
 def _is_dynamic_word(w: str) -> bool:
     """A command word bash builds at runtime (variable, glob, partial substitution): unknowable statically."""
     if w in ("[", "[[", SUBST, PSUBST) or base(w) in (SUBST, PSUBST):
@@ -1382,6 +1408,8 @@ def classify_segment(tokens, depth, ctx):
         else:
             v, why = default_rule(words[0], words[1:], seg, ctx)
         seg_add(seg, v, why)
+        if rule is None and not declined and len(words) > 2 and cmd not in _NO_SNIFF and cmd not in _METADATA_CMDS:
+            _sniff_unknown(seg, cmd, words, depth, ctx)
         if (rule is None or cmd in _DEVICE_CHECK_TOO) and cmd in DEVICE_CONTENT_CMDS:
             for a in words[1:]:
                 if is_block_device(a):
@@ -1824,18 +1852,44 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
         if rest and re.fullmatch(r"(x86_64|i[3-6]86|x86|aarch64|armv?[3-8]l?|riscv(32|64)|ppc(64)?(le)?|s390x?|mips(64)?|loongarch(64)?)", rest[0]):
             rest = rest[1:]
         return rest
-    if k == "subrun":                     # conda/poetry/uv/pdm/hatch run <cmd>
+    if k == "subrun":                     # conda/poetry/uv/pdm/hatch run [opts] <cmd>
         rest, _ = _split_opts(args, w.value_opts)
         if rest and rest[0].lower() in ("run", "exec"):
-            inner = rest[1:]
-            return inner[1:] if inner and inner[0] == "--" else inner
+            return _split_opts(rest[1:], w.value_opts)[0]
         return None
-    if k == "secretwrap":                 # doppler/infisical/op run <cmd>
+    if k == "secretwrap":                 # doppler/infisical/op run [opts] <cmd>
         rest, _ = _split_opts(args, w.value_opts)
         if rest and rest[0].lower() in ("run", "exec", "inject"):
             seg_add(seg, w.floor, w.reason)
-            inner = rest[1:]
-            return inner[1:] if inner and inner[0] == "--" else inner
+            return _split_opts(rest[1:], w.value_opts)[0]
+        return None
+    if k == "capsh":                      # capsh [opts] -- [bash args]
+        seg_add(seg, REVIEW, "changes process capabilities (capsh)")
+        return ["bash"] + args[args.index("--") + 1:] if "--" in args else []
+    if k == "faketime":                   # faketime 'TIME' cmd  |  faketime -f TIME cmd
+        rest, seen = _split_opts(args, w.value_opts)
+        return rest if "-f" in seen else rest[1:]
+    if k == "direnv":                     # direnv exec DIR cmd
+        rest, _ = _split_opts(args, w.value_opts)
+        return rest[2:] if rest[:1] == ["exec"] else None
+    if k == "entr":                       # entr [-s] cmd  (-s: cmd is a shell string)
+        rest, seen = _split_opts(args, w.value_opts)
+        if any("s" in x[1:] for x in seen if not x.startswith("--")) and rest:
+            run_nested(seg, extras, rest[0], depth, ctx, "entr -s: ")
+            return []
+        return rest
+    if k == "nix":                        # nix develop/shell ... -c cmd   |   nix-shell --run 'cmd'
+        if cmd == "nix-shell":
+            payload = _opt_value(args, {"--run", "--command"})
+            if payload:
+                run_nested(seg, extras, payload, depth, ctx, "nix-shell --run: ")
+                return []
+            return None
+        rest, _ = _split_opts(args, w.value_opts)
+        if rest[:1] in (["develop"], ["shell"]):
+            for j, a in enumerate(rest):
+                if a in ("-c", "--command"):
+                    return rest[j + 1:]
         return None
     # plain wrappers: nohup, time, nice, env -S, command, exec, busybox ...
     rest, _ = _split_opts(args, w.value_opts)
@@ -4699,6 +4753,35 @@ for _n in ("proxychains", "proxychains4", "torsocks", "tsocks", "autossh"):
 for _n in ("npx", "bunx", "uvx", "pnpx"):
     WRAPPERS[_n] = W("plain", REVIEW, f"downloads and runs package code ({_n})",
                      frozenset({"-p", "--package", "-c", "--call", "-q", "--quiet", "--yes", "-y", "--no-install", "--shell-mode", "-s", "--node-options", "--python", "-p", "--from", "--with", "--index-url", "-i", "--extra-index-url", "--refresh", "--cache-dir", "--no-cache", "--isolated", "--no-project", "--directory", "--project", "-C", "--all-extras", "--no-all-extras", "--extra", "--no-extra", "--dev", "--no-dev", "--index-strategy", "--keyring-provider", "--allow-insecure-host", "--no-progress", "--verbose", "-v", "--offline", "--no-config", "--no-env-file", "--env-file", "-q", "--quiet", "--python-platform", "--python-version", "--break-system-packages"}))
+for _n, _w in {
+    "fakeroot": W("plain", value_opts=frozenset({"-l", "--lib", "--faked", "-s", "-i", "-b"})),
+    "gosu": W("sudo", REVIEW, "runs as another user (gosu)", skip_pos=1),
+    "su-exec": W("sudo", REVIEW, "runs as another user (su-exec)", skip_pos=1),
+    "setpriv": W("sudo", REVIEW, "changes process privileges (setpriv)",
+                 frozenset({"--reuid", "--regid", "--ruid", "--euid", "--rgid", "--egid", "--groups", "--inh-caps",
+                            "--ambient-caps", "--bounding-set", "--securebits", "--pdeathsig", "--selinux-label",
+                            "--apparmor-profile", "--landlock-access", "--landlock-rule"})),
+    "capsh": W("capsh"),
+    "xvfb-run": W("plain", value_opts=frozenset({"-e", "--error-file", "-f", "--auth-file", "-n", "--server-num", "-p",
+                                                  "--xauth-protocol", "-s", "--server-args", "-w", "--wait"})),
+    "dbus-run-session": W("plain", value_opts=frozenset({"--config-file", "--dbus-daemon"})),
+    "dbus-launch": W("plain", value_opts=frozenset({"--config-file", "--autolaunch"})),
+    "systemd-inhibit": W("plain", value_opts=frozenset({"--what", "--who", "--why", "--mode"})),
+    "caffeinate": W("plain", value_opts=frozenset({"-t", "-w"})),
+    "prlimit": W("pid_or_plain", value_opts=frozenset({"-p", "--pid", "-o", "--output"})),
+    "numactl": W("plain", value_opts=frozenset({"-C", "--cpunodebind", "-N", "-m", "--membind", "-p", "--preferred",
+                                                 "-i", "--interleave", "-P", "--physcpubind", "-w", "--weighted-interleave"})),
+    "chronic": W("plain"), "catchsegv": W("plain"), "fakechroot": W("plain"), "sem": W("plain", value_opts=frozenset({"-j", "--jobs", "--id"})),
+    "cgexec": W("plain", value_opts=frozenset({"-g"})),
+    "faketime": W("faketime", value_opts=frozenset({"-f", "-m", "-p"})),
+    "direnv": W("direnv"),
+    "nsjail": W("perf"),
+    "entr": W("entr"),
+    "nix-shell": W("nix"),
+    "nix": W("nix", value_opts=frozenset({"--option", "--extra-experimental-features", "--log-format", "--store",
+                                          "--profile", "--override-input", "--inputs-from", "--arg", "--argstr"})),
+}.items():
+    WRAPPERS[_n] = _w
 WRAPPERS["arch"] = W("archskip", value_opts=frozenset({"-v", "--version", "-h", "--help"}))
 WRAPPERS["envconsul"] = W("plain", REVIEW, "injects secrets into the command's environment (envconsul)",
                           frozenset({"-prefix", "-secret", "-config", "-consul", "-token", "-vault", "-sane", "-once", "-retry", "-interval", "-upcase", "-kill", "-timeout"}))
