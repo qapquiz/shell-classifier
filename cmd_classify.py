@@ -1184,12 +1184,32 @@ def _analyze_tokens(tokens: list[str], depth: int, ctx: Ctx) -> Result:
         i += 1
     flush_group()
     for g in groups:
-        _pipeline_rules(g)
+        _pipeline_rules(g, depth, ctx)
     _chain_rules(groups)
     return res
 
 
-def _pipeline_rules(group: list[Segment]) -> None:
+def _echoed_text(u: Segment) -> str | None:
+    """The literal text an upstream `echo`/`printf` writes, if that is all it is."""
+    if u.cmd not in ("echo", "printf"):
+        return None
+    try:
+        toks = shlex.split(u.text)
+    except ValueError:
+        return None
+    k = next((j for j, t in enumerate(toks) if base(t) == u.cmd), None)
+    if k is None:
+        return None
+    toks = toks[k + 1:]
+    esc = u.cmd == "printf"
+    while u.cmd == "echo" and toks and re.fullmatch(r"-[neE]+", toks[0]):
+        esc = esc or "e" in toks[0]
+        toks = toks[1:]
+    text = " ".join(toks)
+    return _ansi_c_decode(text) if esc else text
+
+
+def _pipeline_rules(group: list[Segment], depth: int = 0, ctx: Ctx | None = None) -> None:
     """Rules that only make sense inside a pipeline (pipe-to-shell, exfil, find|xargs)."""
     if len(group) < 2:
         return
@@ -1201,6 +1221,15 @@ def _pipeline_rules(group: list[Segment]) -> None:
             seg.info.fetch = True
             seg_add(seg, REVIEW, "writes network output to a file")
         if seg.info.interpreter_stdin:
+            echoed = _echoed_text(group[i - 1])
+            if echoed and ctx is not None and depth < MAX_DEPTH:
+                if not seg.interp or seg.interp in SHELLS or seg.interp == "sh":
+                    r = analyze(echoed, depth + 1, ctx)
+                    if r.verdict != NOT_FLAGGED:
+                        seg_add(seg, r.verdict, [f"piped script: {x}" for x in r.reasons])
+                else:
+                    v, why = inline_code_sev(echoed, ctx)
+                    seg_add(seg, v, why)
             if any(u.info.network or u.info.netcat for u in up):
                 seg_add(seg, RISKY, "network output piped into an interpreter (remote code execution)")
             elif any(u.info.decoder for u in up):
@@ -1392,6 +1421,10 @@ def _sniff_unknown(seg: Segment, cmd: str, words: list[str], depth: int, ctx: Ct
         return
 
 
+_AUTH_OPTS = {"-H", "--header", "-u", "--user", "--oauth2-bearer", "--proxy-user", "--http-password", "--password",
+              "--token", "-t"}
+
+
 def _is_dynamic_word(w: str) -> bool:
     """A command word bash builds at runtime (variable, glob, partial substitution): unknowable statically."""
     if w in ("[", "[[", SUBST, PSUBST) or base(w) in (SUBST, PSUBST):
@@ -1463,6 +1496,10 @@ def classify_segment(tokens, depth, ctx):
             if ctx.secret_subst:
                 seg.info.secret = True
                 seg_add(seg, REVIEW, "uses output of a command substitution that reads secrets")
+                auth_header = prev in _AUTH_OPTS or a.startswith(("-H", "--header=", "-u", "--user=")) \
+                    or re.match(r"(?i)\s*(?:proxy-)?authorization\s*:", a)
+                if seg.info.network and SUBST in a and not auth_header:
+                    seg_add(seg, RISKY, "sends the output of a secret-reading command over the network")
             if ctx.net_subst or ctx.ps_net:
                 seg.info.network = True
         if is_sensitive(a) and not (family and prev in IDENTITY_OPTS) and not a.startswith("-") \
@@ -1731,6 +1768,9 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
         info.sudo = True
         rest, seen = _split_opts(args, w.value_opts)
         if any(s in ("-i", "-s", "--login", "--shell") for s in seen):
+            if rest:
+                seg_add(seg, w.floor, w.reason + " (through a login shell)")
+                return rest                  # sudo -s cmd args == $SHELL -c 'cmd args'
             seg_add(seg, w.floor, w.reason + " (opens an interactive shell)")
             return []
         if any(s in ("-e", "--edit") for s in seen) or cmd == "sudoedit":
@@ -3444,6 +3484,16 @@ def rule_gh(args, seg, depth, ctx, extras, cmd):
     sub = rest[0] if rest else ""
     sub2 = rest[1] if len(rest) > 1 else ""
     acc = Acc()
+    if (sub == "gist" and sub2 in ("create", "new", "edit")) or (sub == "release" and sub2 in ("create", "upload")) \
+            or (sub in ("issue", "pr") and any(a in ("-F", "--body-file") or a.startswith("--body-file=") for a in args)) \
+            or (sub == "api" and any(re.search(r"=@", a) or a == "--input" or a.startswith("--input=") for a in args)):
+        seg.info.upload = True
+        for k, a in enumerate(args):
+            src = a.split("=@", 1)[1] if "=@" in a else (args[k + 1] if a == "--input" and k + 1 < len(args)
+                                                         else a.partition("=")[2] if a.startswith("--input=") else "")
+            if src and src != "-" and is_sensitive(src):
+                seg.info.secret = True
+                acc.add(RISKY, f"uploads sensitive file {src}")
     if sub == "auth" and sub2 == "token":
         seg.info.secret = True
         acc.add(REVIEW, "prints an authentication token")
@@ -4571,7 +4621,8 @@ def rule_decoder(args, seg, depth, ctx, extras, cmd):
         seg.info.decoder = True
     elif cmd in _DECODE_FLAGS:
         want = _DECODE_FLAGS[cmd]
-        seg.info.decoder = bool(flag_chars(args) & set(want)) or want in args
+        seg.info.decoder = bool(flag_chars(args) & set(want)) or want in args \
+            or any(a in ("--decode", "--decompress", "--uncompress", "-revert", "--revert") for a in args)
     elif cmd in ("openssl", "gpg", "gpg2", "age", "sops"):
         seg.info.decoder = any(a in ("-d", "--decrypt", "-D", "--decode") for a in args)
         if cmd == "openssl" and "s_client" in args:
