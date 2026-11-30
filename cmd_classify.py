@@ -619,6 +619,26 @@ def _heredoc_ops(line: str) -> list[tuple[re.Match, str, bool]]:
     return ops
 
 
+def _heredoc_shell_head(prefix: str) -> str | None:
+    """`ssh host <<EOF`, `sudo -i <<EOF`, `su - bob <<EOF`: the body is a shell script for that command."""
+    try:
+        toks = tokenize(prefix)
+    except ValueError:
+        return None
+    cut = max((k for k, t in enumerate(toks) if t in _CHAIN_SEPS or t in _PIPE_SEPS or t in ("(", ")")), default=-1)
+    toks = [t for t in toks[cut + 1:] if not _ASSIGN_RE.match(t)]
+    if not toks:
+        return None
+    head = base(toks[0])
+    if head == "ssh":
+        return "ssh"
+    if head in ("sudo", "doas", "run0") and any(t in ("-i", "-s", "--login", "--shell") for t in toks[1:]):
+        return head
+    if head in ("su", "runuser") and not any(t in ("-c", "--command") for t in toks[1:]):
+        return head
+    return None
+
+
 def _heredoc_heads(line: str, m: re.Match) -> set[str]:
     return _command_names(line[:m.start()]) | _command_names(line[m.end():])
 
@@ -645,13 +665,19 @@ def extract_heredocs(text: str, depth: int, ctx: Ctx, nested: list[Result]) -> s
                                                           [f"heredoc <<{delim} is never terminated"])]))
             heads = _heredoc_heads(line, m)
             body_text = "\n".join(body)
+            remote = _heredoc_shell_head(line[:m.start()])
+            if remote:
+                nested.append(Result(REVIEW, [], [Segment(f"{remote} <<{delim}", "", REVIEW,
+                                                          [f"heredoc script run by {remote}"])]))
+                nested.append(analyze(body_text, depth + 1, ctx))
+                continue
             if heads & (INTERPRETERS | {"eval", "xargs", "source", "."}):
                 nested.append(analyze(body_text, depth + 1, ctx))
                 continue
             if not quoted:
                 extract_substitutions(body_text, depth, ctx, nested)
             if heads & DB_CLIENTS:
-                nested.append(_sql_check(body_text))
+                nested.append(_sql_check(body_text, depth, ctx))
             elif _DEVTCP_RE.search(body_text) or _FORKBOMB_RE.search(body_text):
                 nested.append(Result(RISKY, ["heredoc contains a network shell redirection / fork bomb"],
                                      [Segment("heredoc body", "", RISKY,
@@ -1220,11 +1246,23 @@ def _chain_rules(groups: list[list[Segment]]) -> None:
                 break
 
 
-def _sql_check(text: str) -> Result:
+_SQL_SHELL_RE = re.compile(r"(?:^|[\s;])\\!\s*([^\n]*)|^\s*\.(?:shell|system)\s+([^\n]*)|^\s*system\s+([^\n]*)", re.M | re.I)
+
+
+def sql_shell_escapes(text: str) -> list[str]:
+    """Shell commands run by database-client escapes: psql/mysql \\!, sqlite .shell/.system, mysql system."""
+    return [next(g for g in m.groups() if g is not None) for m in _SQL_SHELL_RE.finditer(text)]
+
+
+def _sql_check(text: str, depth: int = 0, ctx: Ctx | None = None) -> Result:
+    res = Result()
     sev, reason = sql_severity(text)
-    if sev == NOT_FLAGGED:
-        return Result()
-    return Result(sev, [reason], [Segment("(heredoc to database client)", "", sev, [reason])])
+    if sev != NOT_FLAGGED:
+        res.segments.append(Segment("(heredoc to database client)", "", sev, [reason]))
+    for cmd in sql_shell_escapes(text):
+        res.segments.append(Segment("(database client shell escape)", "", REVIEW, ["database client runs a shell command"]))
+        res.absorb(analyze(cmd, depth + 1, ctx))
+    return _finish(res)
 
 
 def _absorb_into(seg: Segment, extras: list[Segment], r: Result, prefix: str) -> None:
@@ -1448,6 +1486,8 @@ def _stdin_feeds(seg: Segment, redirs, words, depth: int, ctx: Ctx, extras: list
             if seg.cmd in DB_CLIENTS:
                 v, why = sql_severity(path)
                 seg_add(seg, v, f"SQL here-string: {why}" if why else None)
+                for c in sql_shell_escapes(path):
+                    run_nested(seg, extras, c, depth, ctx, f"{seg.cmd} shell escape: ", "database client runs a shell command")
             if not seg.info.interpreter_stdin:
                 continue
             if not seg.interp or seg.interp in SHELLS:
@@ -2073,6 +2113,8 @@ def rule_chmod(args, seg, depth, ctx, extras):
     for t in ops[1:]:
         s, why = perm_target_sev(t, rec)
         acc.add(s, why)
+    if ops[1:] and (re.fullmatch(r"[0-7]?[2467][0-7]{3}", mode) or re.search(r"\+[rwxXt]*s", mode)):
+        acc.add(REVIEW, f"sets the setuid/setgid bit ({mode})")
     if world_writable and ops[1:]:
         acc.add(REVIEW, f"sets permissive/odd permissions ({mode})")
     return acc.result()
@@ -2578,20 +2620,44 @@ def rule_printenv(args, seg, depth, ctx, extras):
 
 def rule_kill(args, seg, depth, ctx, extras):
     acc = Acc()
-    sig = (_opt_value(args, {"-s", "--signal"}) or "").upper()
-    force = "-9" in args or "KILL" in sig or bool(re.search(r"-(?:9|KILL|SIGKILL)\b", " ".join(args)))
-    numeric = [a for a in args if re.fullmatch(r"-?\d+", a)]
-    targets = numeric[1:] if numeric and numeric[0].startswith("-") else numeric
-    if numeric and not numeric[0].startswith("-"):
-        targets = numeric
+    if args and args[0] in ("-l", "-L", "--list", "--table"):
+        return acc.result()
+    sig, targets = "", []
+    i, n = 0, len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            targets.extend(args[i + 1:])
+            break
+        if a in ("-s", "--signal", "-n"):
+            sig = args[i + 1] if i + 1 < n else ""
+            i += 2
+            continue
+        if a.startswith("--signal="):
+            sig = a.partition("=")[2]
+        elif not sig and not targets and re.fullmatch(r"-(?:[A-Za-z][A-Za-z0-9+-]*|\d+)", a):
+            sig = a[1:]                    # the first -SIG / -N is the signal; later -N are process groups
+        else:
+            targets.append(a)
+        i += 1
+    force = sig.upper().removeprefix("SIG") in ("9", "KILL")
     for t in targets:
-        if t.lstrip("-") in ("1", "0"):
+        if t in ("0", "1", "-1"):
             acc.add(RISKY, f"kills init/all processes (kill {t})")
-        elif t.startswith("-"):
+        elif re.fullmatch(r"-\d+", t):
             acc.add(RISKY, "kills an entire process group")
         elif force:
             acc.add(REVIEW, "sends SIGKILL")
     return acc.result()
+
+
+def rule_init(args, seg, depth, ctx, extras):
+    ops = [a for a in args if not a.startswith("-")]
+    if ops and ops[0] in ("0", "6"):
+        return RISKY, [f"init {ops[0]} powers off / reboots the machine"]
+    if ops and ops[0].lower() in ("1", "s", "single", "2", "3", "4", "5", "emergency", "rescue"):
+        return REVIEW, [f"init {ops[0]} switches the runlevel"]
+    return NOT_FLAGGED, []
 
 
 def rule_pkill(args, seg, depth, ctx, extras):
@@ -2989,7 +3055,11 @@ def _docker_run(acc, seg, depth, ctx, extras, sargs):
         pos.extend(sargs[i:])
         break
     for mval in mounts:
-        src = mval.split(":")[0] if ":" in mval else (re.split(r"[,=]", mval)[1] if mval.startswith("type=") and "," in mval else mval)
+        if "=" in mval and re.search(r"(?:^|,)(?:type|source|src|target|dst|destination)=", mval):
+            kv = dict(x.partition("=")[::2] for x in mval.split(","))
+            src = kv.get("source") or kv.get("src") or ""
+        else:
+            src = mval.split(":")[0] if ":" in mval else mval
         if src.strip() in _SYSTEM_MOUNT or src.strip().startswith(("/etc/", "/root/", "/home/", "/proc/", "/sys/", "/boot/", "/var/lib/docker")):
             danger.append("mounts a system directory into the container")
     if any(cap in a for a in sargs for cap in ("--cap-add=SYS_ADMIN", "--cap-add=NET_ADMIN", "--cap-add=SYS_PTRACE", "--cap-add=ALL", "--cap-add=SYS_MODULE", "--cap-add=SYS_RAWIO")):
@@ -3077,6 +3147,16 @@ def rule_kubectl(args, seg, depth, ctx, extras, cmd="kubectl"):
     if sub == "auth":
         if "revoke" in sargs:
             return REVIEW, ["revokes Kubernetes authentication"]
+    if sub == "get" and any(r in ("secret", "secrets") or r.startswith(("secret/", "secrets/")) for r in sargs) \
+            and any(a in ("-o", "--output") or a.startswith(("-o", "--output=")) for a in sargs):
+        seg.info.secret = True
+        return REVIEW, [f"{cmd} get secret -o prints secret values"]
+    if sub == "config" and "view" in sargs and "--raw" in sargs:
+        seg.info.secret = True
+        return REVIEW, [f"{cmd} config view --raw prints cluster credentials"]
+    if sub == "create" and sargs[:1] == ["token"]:
+        seg.info.secret = True
+        return REVIEW, [f"{cmd} create token prints a service-account token"]
     if sub in ("cp", "port-forward", "proxy"):
         seg.info.network = True
     return NOT_FLAGGED, []
@@ -3291,7 +3371,7 @@ _SQL_RISKY = re.compile(
     r"\bCONFIG\s+SET\s+(?:dir|dbfilename)\b|\bSLAVEOF\b|\bREPLICAOF\b|\bDEBUG\s+(?:JMAP|SEGFAULT|SLEEP|OBJECT)\b|"
     r"\bPURGE\s+(?:MASTER|BINARY)\s+LOGS\b|\bRESET\s+MASTER\b|deleteMany\s*\(\s*\{\s*\}\s*\)|delete_all\s*\(|"
     r"\bKILL\s+(?:QUERY|CONNECTION|SESSION)\b|\bSTOP\s+(?:MASTER|REPLICA|SLAVE)\b|\bREMOVE\s+SHARD\b|"
-    r"\bpg_terminate_backend\b|\bRENAME\s+USER\b|\bEXEC\s+xp_cmdshell\b", re.I)
+    r"\bpg_terminate_backend\b|\bRENAME\s+USER\b|\bEXEC\s+xp_cmdshell\b|\bCOPY\b[^;]*?\b(?:TO|FROM)\s+PROGRAM\b", re.I)
 _SQL_REVIEW = re.compile(
     r"\bDROP\s+(?:INDEX|VIEW|USER|ROLE|FUNCTION|TRIGGER|SEQUENCE|PROCEDURE|FOREIGN\s+TABLE|MATERIALIZED\s+VIEW)\b|"
     r"\bALTER\s+(?:TABLE|DATABASE|SCHEMA|USER|INDEX)\b|\bCREATE\s+(?:USER|ROLE)\b|\bGRANT\s|\bREVOKE\s|"
@@ -3319,6 +3399,9 @@ def rule_db(args, seg, depth, ctx, extras, cmd):
     text = " ".join(args)
     v, why = sql_severity(text)
     acc.add(v, why)
+    for a in args:
+        for c in sql_shell_escapes(a):
+            run_nested(seg, extras, c, depth, ctx, f"{cmd} shell escape: ", "database client runs a shell command")
     op = next((a for a in args if not a.startswith("-")), "")
     if cmd == "mysqladmin":
         if op == "drop":
@@ -4861,6 +4944,7 @@ _reg(("echo", "printf"), rule_echo)
 _reg(("printenv",), rule_printenv)
 _reg(("kill",), rule_kill)
 _reg(("pkill",), rule_pkill)
+_reg(("init", "telinit"), rule_init)
 RULES["systemctl"] = lambda a, s, d, c, e: rule_systemctl(a, s, d, c, e)
 _reg(("loginctl",), rule_loginctl)
 _reg(("crontab",), rule_crontab)

