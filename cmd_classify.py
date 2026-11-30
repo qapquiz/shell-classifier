@@ -41,6 +41,7 @@ MAX_DEPTH = 25
 SUBST = "__SUBST__"        # stands in for $( ... ) / `...`
 PSUBST = "__PSUBST__"      # stands in for <( ... ) / >( ... )
 PLACEHOLDER = "?"          # unknown path (xargs input, find {}, unresolved variable)
+STDIN_PATHS = {"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
 
 
 # ====================================================================== types
@@ -68,6 +69,8 @@ class Segment:
     info: SegInfo = field(default_factory=SegInfo)
     pipeline: int = 0
     writes_file: bool = False     # stdout is written to a regular file (download-to-disk)
+    interp: str = ""              # interpreter the segment ends in (bash, python, ...)
+    xargs: bool = False           # arguments come from stdin (xargs / parallel)
 
 
 @dataclass
@@ -785,6 +788,8 @@ def extract_substitutions(text: str, depth: int, ctx: Ctx, nested: list[Result])
             out.append(PSUBST)
             if r.info.network:
                 ctx.ps_net = True
+            if c == ">" and r.info.interpreter_stdin:
+                ctx.ps_exec = True
             i = j + 1 if j != -1 else n
             continue
         out.append(c)
@@ -1172,7 +1177,12 @@ def _split_redirects(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]
         if _REDIR_RE.fullmatch(t) and ("<" in t or ">" in t):
             if words and re.fullmatch(r"\d", words[-1]):
                 words.pop()                      # fd prefix such as the 2 in `2>`
-            if t in ("<<", "<<<"):
+            if t == "<<<":
+                if i + 1 < n:
+                    redirs.append(("herestring", tokens[i + 1]))
+                i += 2
+                continue
+            if t == "<<":
                 i += 2                           # heredoc bodies were removed earlier
                 continue
             op = t
@@ -1256,10 +1266,12 @@ def classify_segment(tokens, depth, ctx):
     extras = []
     words, redirs = _split_redirects(tokens)
     for kind, path in redirs:
+        if kind == "herestring":
+            continue
         if kind == "write":
             s, why = write_target_sev(path)
             seg_add(seg, s, why)
-            if s == NOT_FLAGGED and not _is_stream_target(path):
+            if s == NOT_FLAGGED and not _is_stream_target(path) and path != PSUBST:
                 seg.writes_file = True
         else:
             if is_sensitive(path):
@@ -1301,6 +1313,7 @@ def classify_segment(tokens, depth, ctx):
                     seg_add(seg, RISKY, f"accesses raw block device {a}")
     else:
         seg.cmd = base(tokens[0]) if tokens else ""
+    _stdin_feeds(seg, redirs, words, depth, ctx, extras)
     # generic secret scan (identity files handed to ssh/scp are fine; metadata-only commands do not read content)
     family = seg.cmd in SSH_FAMILY
     prev = ""
@@ -1321,6 +1334,33 @@ def classify_segment(tokens, depth, ctx):
     return seg, extras
 
 
+def _stdin_feeds(seg: Segment, redirs, words, depth: int, ctx: Ctx, extras: list[Segment]) -> None:
+    """What an interpreter reading stdin actually reads: here-strings, `< file`, `< <(...)`, >(sh)."""
+    if ctx.ps_exec and (PSUBST in words or any(k == "write" and p == PSUBST for k, p in redirs)):
+        seg.info.interpreter_stdin = True          # output goes into >(sh ...)
+        if seg.info.network:
+            seg_add(seg, RISKY, "network output fed into an interpreter through a process substitution")
+    for kind, path in redirs:
+        if kind == "herestring":
+            if seg.cmd in DB_CLIENTS:
+                v, why = sql_severity(path)
+                seg_add(seg, v, f"SQL here-string: {why}" if why else None)
+            if not seg.info.interpreter_stdin:
+                continue
+            if not seg.interp or seg.interp in SHELLS:
+                _absorb_into(seg, extras, analyze(path, depth + 1, ctx), f"{seg.interp or 'shell'} <<<: ")
+            else:
+                v, why = inline_code_sev(path, ctx)
+                seg_add(seg, v, why)
+        elif kind == "read" and seg.info.interpreter_stdin:
+            if path == PSUBST:
+                seg_add(seg, RISKY if ctx.ps_net else REVIEW, "interpreter reads the output of a process substitution")
+            elif not _is_stream_target(path):
+                seg.info.executes = True           # `sh < file` runs that file
+                if is_temp(path):
+                    seg_add(seg, REVIEW, "executes a script from a world-writable directory")
+
+
 def inline_code_sev(code: str, ctx: Ctx) -> tuple[str, list[str]]:
     acc = Acc()
     acc.add(REVIEW, "inline code passed to an interpreter (not statically verifiable)")
@@ -1333,6 +1373,9 @@ def inline_code_sev(code: str, ctx: Ctx) -> tuple[str, list[str]]:
     return acc.result()
 
 
+_STDIN_CODE_RE = re.compile(r"""^\s*(?:eval\s+)?["']?(?:\{\}|\$[@*0-9]|\$\{[@*0-9]\}|__SUBST__)?["']?\s*$""")
+
+
 def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, ctx: Ctx,
                        extras: list[Segment]) -> list[str]:
     """sh/bash -c, python -c, perl -e, node -e, php -r, pwsh -Command ... and scripts/stdin."""
@@ -1341,16 +1384,24 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
     inline_chars = {f[1:] for f in inline_flags if len(f) == 2}
     value_short = {v[1:] for v in w.value_opts if len(v) == 2}
     script = inline = module = None
-    encoded = stdin_flag = interactive = False
+    encoded = stdin_flag = False
+    seg.interp = cmd
     i, n = 0, len(args)
+    rest_at = n                      # first arg after the inline code (perl -i file targets)
     after: list[str] = []
     while i < n:
         a = args[i]
         if a == "--":
+            if stdin_flag:           # sh -s -- args: the script still comes from stdin
+                break
             script = args[i + 1] if i + 1 < n else None
             break
         if a in inline_flags:
             inline = args[i + 1] if i + 1 < n else ""
+            rest_at = i + 2
+            if inline == "--" and w.kind == "shell":      # bash -c -- 'cmd'
+                inline = args[i + 2] if i + 2 < n else ""
+                rest_at = i + 3
             break
         if a.startswith("--"):
             name, eq, val = a.partition("=")
@@ -1367,14 +1418,19 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
             if name in ("--encodedcommand", "--encodedarguments", "-enc", "--enc"):
                 encoded = True
                 break
-            if name in ("--interactive", "--login"):
-                interactive = True
             i += 1
+            continue
+        if a.startswith("+") and len(a) > 1 and cmd in SHELLS:     # bash +x / +o pipefail
+            i += 2 if a in ("+o", "+O") else 1
             continue
         if a.startswith("-") and len(a) > 1:
             hit = next((k for k, ch in enumerate(a[1:], 1) if ch in inline_chars), None)
             if hit is not None:
                 inline = a[hit + 1:] or (args[i + 1] if i + 1 < n else "")
+                rest_at = i + 1 if a[hit + 1:] else i + 2
+                if not a[hit + 1:] and inline == "--" and w.kind == "shell":
+                    inline = args[i + 2] if i + 2 < n else ""
+                    rest_at = i + 3
                 break
             if cmd.startswith("python") and "m" in a[1:]:
                 k = a.index("m", 1)
@@ -1388,25 +1444,27 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
                 if a.strip("-") in ("f", "file"):
                     script = args[i + 1] if i + 1 < n else None
                     break
-            if "i" in a[1:] and cmd in SHELLS | {"python", "python3", "node", "nodejs", "lua", "php", "ruby"}:
-                interactive = True
             if "s" in a[1:] and cmd in SHELLS:
                 stdin_flag = True
             hit = next((k for k, ch in enumerate(a[1:], 1) if ch in value_short), None)
             i += 1 if (hit is not None and hit < len(a) - 1) else (2 if hit is not None else 1)
             continue
+        if stdin_flag:               # sh -s arg...: positionals are arguments to the stdin script
+            break
         script = a
         break
     if encoded:
         seg_add(seg, RISKY, "encoded (obfuscated) command passed to the interpreter")
         return []
     if inline is not None:
+        if seg.xargs and _STDIN_CODE_RE.match(inline):
+            info.interpreter_stdin = True      # xargs sh -c '{}': the code itself comes from stdin
+            return []
         if w.kind == "shell":
             _absorb_into(seg, extras, analyze(inline, depth + 1, ctx), f"{cmd} -c: ")
             return []
         if cmd == "perl" and ("i" in flag_chars(args) or "p" in flag_chars(args)):
-            files = args[i + 1:] if i < len(args) else []
-            for f in files:
+            for f in args[rest_at:]:
                 if not f.startswith("-"):
                     s2, why = write_target_sev(f)
                     seg_add(seg, s2, why)
@@ -1422,7 +1480,7 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
         if base(module) in ("pip", "pip3", "pip2"):
             return ["pip"] + after
         return []
-    if script is not None and script != "-":
+    if script is not None and norm(script) not in STDIN_PATHS:
         p = norm(script)
         info.executes = True
         if script == PSUBST:
@@ -1434,9 +1492,7 @@ def _apply_interpreter(cmd: str, args: list[str], w: "W", seg: Segment, depth: i
         elif is_temp(p):
             seg_add(seg, REVIEW, "executes a script from a world-writable directory")
         return []
-    if interactive and not stdin_flag:
-        return []
-    info.interpreter_stdin = True
+    info.interpreter_stdin = True    # no script/inline code (or -s, -i, /dev/stdin): runs whatever stdin holds
     return []
 
 
@@ -1492,9 +1548,19 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
         return []
     if k in ("xargs", "parallel"):
         rest, _ = _split_opts(args, w.value_opts)
+        seg.xargs = True
         if k == "parallel":
             cut = next((i for i, t in enumerate(rest) if t in (":::", "::::")), len(rest))
+            if rest and cut == 0:              # parallel ::: 'cmd1' 'cmd2': every argument is a command
+                for c in rest[1:]:
+                    if c not in (":::", "::::", ":::+", "::::+"):
+                        _absorb_into(seg, extras, analyze(c, depth + 1, ctx), "parallel: ")
+                return []
             rest = rest[:cut]
+            if not rest:                       # commands are read from stdin
+                info.interpreter_stdin = True
+                seg.interp = "sh"
+                return []
         if not rest:
             return ["echo"] if k == "xargs" else []
         if not any(re.search(r"\{\}|\{[a-zA-Z_]+\}|\{\d+\}", t) for t in rest) and base(rest[0]) in PATH_CONSUMERS:
@@ -2138,6 +2204,10 @@ def rule_source(args, seg, depth, ctx, extras):
     if not ops:
         return NOT_FLAGGED, []
     p = ops[0]
+    if norm(p) in STDIN_PATHS:
+        seg.info.interpreter_stdin = True
+        seg.interp = "sh"
+        return NOT_FLAGGED, []
     if p == PSUBST:
         return (RISKY if ctx.ps_net else REVIEW), ["sources the output of a process substitution"]
     if p == SUBST:

