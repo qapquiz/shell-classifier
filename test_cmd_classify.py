@@ -331,6 +331,14 @@ E += [
  ("gh api repos/x/y/issues -F body=@.env","RISKY"), ("gh release upload v1 ~/.aws/credentials","RISKY"), ("gh release upload v1 dist/app.tgz","NOT_FLAGGED"),
  ("sudo -s rm -rf /","RISKY"), ("sudo -i rm -rf ~","RISKY"), ("sudo -s","REVIEW"), ("sudo -i ls","REVIEW"),
 ]
+# --- cleanup regressions: wrapper option lists (phase 10)
+E += [
+ ("uv run --frozen rm -rf /","RISKY"), ("uv --quiet run rm -rf /","RISKY"), ("uv run --no-sync --with x pytest","NOT_FLAGGED"), ("poetry run --no-root rm -rf /","RISKY"),
+ ("aws-vault exec prod -- rm -rf /","RISKY"), ("aws-vault --debug exec prod -- rm -rf /","RISKY"), ("aws-vault exec prod -- aws s3 ls","REVIEW"),
+ ("chamber exec svc -- rm -rf /","RISKY"), ("conda run --no-capture-output -n env rm -rf /","RISKY"), ("mise exec -- rm -rf /","RISKY"),
+ ("screen -S x -X exec rm -rf /","REVIEW"), ("xfs_info /dev/sda1","NOT_FLAGGED"), ("xfs_growfs /mnt","REVIEW"),
+ ("gofmt -w .","NOT_FLAGGED"), ("goreleaser release","NOT_FLAGGED"), ("7za d x.7z f","REVIEW"),
+]
 t=time.time(); bad=[]
 for c, exp in E:
     try:

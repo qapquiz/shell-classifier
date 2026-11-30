@@ -1243,7 +1243,7 @@ def _pipeline_rules(group: list[Segment], depth: int = 0, ctx: Ctx | None = None
         if (seg.info.netcat or (seg.info.network and seg.info.upload)) and any(u.info.secret for u in up):
             seg_add(seg, RISKY, "sensitive data sent over the network")
         if seg.cmd in DB_CLIENTS:
-            text = " ".join(shlex.split(u.text) and " ".join(t for t in u.text.split() if not t.startswith("-")) or "" for u in up)
+            text = " ".join(t for u in up for t in u.text.split() if not t.startswith("-"))
             v, why = sql_severity(text)
             if v != NOT_FLAGGED:
                 seg_add(seg, v, f"SQL piped into {seg.cmd}: {why}")
@@ -1891,17 +1891,6 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
         return rest[w.skip_pos:]
     if k == "perf":
         return args[args.index("--") + 1:] if "--" in args else []
-    if k == "kubectl_exec":
-        if "--" in args:
-            seg_add(seg, REVIEW, "runs a command inside a pod")
-            return args[args.index("--") + 1:]
-        return []
-    if k == "docker_exec":
-        rest, _ = _split_opts(args, w.value_opts)
-        if rest:
-            seg_add(seg, REVIEW, "runs a command inside a container")
-            return rest[1:]
-        return []
     if k == "proot":
         rest, _ = _split_opts(args, w.value_opts)
         if rest and ("/" in rest[0] or rest[0].startswith("~")):
@@ -1935,13 +1924,13 @@ def apply_wrapper(cmd: str, args: list[str], w: "W", seg: Segment, depth: int, c
     if k == "subrun":                     # conda/poetry/uv/pdm/hatch run [opts] <cmd>
         rest, _ = _split_opts(args, w.value_opts)
         if rest and rest[0].lower() in ("run", "exec"):
-            return _split_opts(rest[1:], w.value_opts)[0]
+            return rest[rest.index("--") + 1:] if "--" in rest else _split_opts(rest[1:], w.value_opts)[0]
         return None
     if k == "secretwrap":                 # doppler/infisical/op run [opts] <cmd>
         rest, _ = _split_opts(args, w.value_opts)
         if rest and rest[0].lower() in ("run", "exec", "inject"):
             seg_add(seg, w.floor, w.reason)
-            return _split_opts(rest[1:], w.value_opts)[0]
+            return rest[rest.index("--") + 1:] if "--" in rest else _split_opts(rest[1:], w.value_opts)[0]
         return None
     if k == "capsh":                      # capsh [opts] -- [bash args]
         seg_add(seg, REVIEW, "changes process capabilities (capsh)")
@@ -2014,29 +2003,12 @@ _SHELL_OPTS = frozenset({"-o", "--rcfile", "--init-file", "-O"})
 _SUDO_OPTS = frozenset({"-u", "--user", "-g", "--group", "-h", "--host", "-C", "--close-from", "-D",
                         "--chdir", "-R", "--chroot", "-T", "--command-timeout", "-p", "--prompt", "-r",
                         "--role", "-t", "--type", "-U", "--other-user"})
-_PSEUDO_OPTS = frozenset({"-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd", "--root", "-r",
-                          "-W", "--wdns", "--no-fork", "-F", "--mount", "--uts", "--ipc", "--net", "--pid",
-                          "--cgroup", "--user", "-m", "-u", "-i", "-n", "-p", "-C", "-U", "--map-root-user",
-                          "-r", "--map-current-user", "--map-auto-user", "--map-user", "--map-group",
-                          "--setgroups", "-f", "--fork", "--kill-child", "--mount-proc", "-T", "-M", "-Z",
-                          "--keep-caps", "--propagation", "--sethostname", "-n", "--root", "-R", "--wdns"})
 _SSH_OPTS = frozenset({"-i", "--identity-file", "-F", "--config", "-p", "--port", "-l", "--login", "-J",
                        "--jump", "-o", "--option", "-D", "-L", "-R", "-b", "--bind-address", "-c", "--cipher",
                        "-e", "--escape", "-m", "--mac", "-S", "-W", "-w", "-B", "-I", "-E", "--user",
                        "--host-key-algorithms", "--proxy", "--ssh-option", "--certificate-file", "--ca",
                        "--remote-command", "-Q", "-O"})
 _ENV_OPTS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
-_NSPAWN_OPTS = frozenset({"-D", "--directory", "--image", "-i", "--machine", "-M", "--uuid", "--read-only", "-b",
-                          "--boot", "--bind", "-B", "--tmpfs", "--overlay", "--ro-bind", "--network-interface",
-                          "--network-macvlan", "--network-bridge", "--network-veth", "--port", "-p", "--private-network",
-                          "--private-users", "--private-users-ownership", "-u", "--user", "--hostname", "--unit",
-                          "-U", "--property", "--slice", "--setenv", "-E", "--bind-user", "--kill-signal",
-                          "--link-journal", "--no-ask-password", "--register", "--keep-unit", "--quiet", "-q",
-                          "--ephemeral", "--suppress-sync", "--inaccessible", "--pivot-root", "--private-pids",
-                          "--version", "--rlimit", "--oom-score-adjust", "--settings-override", "--load-credential",
-                          "--set-credential", "--chdir", "--cap", "--no-new-privileges", "--drop-capability",
-                          "--system-call-filter", "--hostname", "--resolv-conf", "--timezone", "--rlimit",
-                          "--no-pager", "--console", "--notify-ready", "-j"})
 WRAPPERS = {
     # privilege escalation
     "sudo": W("sudo", REVIEW, "runs with elevated privileges (sudo)", _SUDO_OPTS),
@@ -2085,7 +2057,7 @@ WRAPPERS = {
     "linux32": W("plain", skip_pos=1), "linux64": W("plain", skip_pos=1),
     "proot": W("proot", value_opts=frozenset({"-r", "--rootfs", "-R", "--rootfs-id", "-b", "--bind", "-B", "--bind-id", "-w", "--cwd", "-i", "--change-id", "-u", "--user-id", "-g", "--group-id", "-q", "--qemu", "-k", "--kernel-release"})),
     "bwrap": W("plain", value_opts=frozenset({"--bind", "-b", "--bind-try", "--dev-bind", "--dev-bind-try", "--ro-bind", "--ro-bind-try", "--proc", "--dev", "--tmpfs", "--mqueue", "--dir", "--file", "--bind-data", "--ro-bind-data", "--symlink", "--chdir", "--setenv", "--unsetenv", "--chmod", "--size", "--args", "--log-level", "--log-file", "--block-fd", "--info-fd", "--json-status-fd", "--userns-block-fd", "--seccomp-fd", "--add-seccomp-fd", "--cap-bound", "--hostname", "--uid", "--gid"})),
-    "firejail": W("plain", value_opts=frozenset({"--profile", "--ignore", "--bandwidth", "--nice", "--cpu", "--env", "--ip", "--net", "--netmask", "--defaultgw", "--dns", "--hostname", "--hosts-file", "--name", "--x11", "--dbus", "--protocol", "--shell", "--join", "--join-or-start", "--timeout", "--rlimit", "--output", "--tmpfs", "--bind", "--mnt", "--overlay", "--whitelist", "--blacklist", "--read-only", "--read-write", "--noexec", "--private-etc", "--private-bin", "--private-lib", "--private-opt", "--private-srv", "--private-var", "--private-run", "--private-dev", "--private-tmp", "--fsfilter", "--caps", "--seccomp", "--trace", "--appimage", "--include", "--postexec", "--or", "--and", "--not", "--timeout", "--wait", "--shutdown", "--tree", "--list", "--top", "--netstats", "--audit", "--debug" if False else "--debug"})),
+    "firejail": W("plain", value_opts=frozenset({"--profile", "--ignore", "--bandwidth", "--nice", "--cpu", "--env", "--ip", "--net", "--netmask", "--defaultgw", "--dns", "--hostname", "--hosts-file", "--name", "--x11", "--dbus", "--protocol", "--shell", "--join", "--join-or-start", "--timeout", "--rlimit", "--output", "--tmpfs", "--bind", "--mnt", "--overlay", "--whitelist", "--blacklist", "--read-only", "--read-write", "--noexec", "--private-etc", "--private-bin", "--private-lib", "--private-opt", "--private-srv", "--private-var", "--private-run", "--private-dev", "--private-tmp", "--fsfilter", "--caps", "--seccomp", "--trace", "--appimage", "--include", "--postexec", "--or", "--and", "--not", "--timeout", "--wait", "--shutdown", "--tree", "--list", "--top", "--netstats", "--audit", "--debug"})),
     "parallel": W("parallel", value_opts=frozenset({"-j", "--jobs", "-n", "--max-lines", "-d", "--delimiter", "-E", "-s", "--block-size", "-L", "--max-args", "--results", "-a", "--arg-file", "--workdir", "--tmpdir", "--timeout", "--retries", "--delay", "--joblog", "--memfree", "--memsuspend", "--nice", "--tagstring", "-S", "--sshlogin", "--sshloginfile", "--return", "--basefile", "--env", "--colsep", "--arg-sep", "--recend", "--recstart", "--shard", "--group", "--halt-on-error", "--halt", "--header", "-P", "--profile"})),
     "xargs": W("xargs", value_opts=frozenset({"-n", "--max-args", "-d", "--delimiter", "-E", "-s", "--max-chars", "-L", "--max-lines", "-P", "--max-procs", "-a", "--arg-file", "-I", "--replace", "-i", "--process-slot-var"})),
     "busybox": W("plain"), "toybox": W("plain"),
@@ -2826,9 +2798,8 @@ def rule_7z(args, seg, depth, ctx, extras):
             if ops:
                 s, why = write_target_sev(ops[0])
                 acc.add(s, why)
-    if sub == "d" and len(args) > 1:
-        s, why = delete_path_sev(args[1], True)
-        acc.add(s, why)
+    if sub == "d":
+        acc.add(REVIEW, "removes entries from an archive")
     return acc.result()
 
 
@@ -3258,6 +3229,23 @@ CLOUD_SECRET_VERBS = {"show", "list", "ls", "get", "print", "reveal", "export", 
                       "keys", "access-token", "connection-strings", "bootstrap", "pull", "whoami"}
 
 
+def _verb_res(verbs) -> list[tuple[str, re.Pattern]]:
+    """One compiled matcher per verb, longest first: `verb`, `group:verb`, `x:verb` as a whole word."""
+    return [(v, re.compile(r"(?:^|[\s:])(?:[\w-]+:)?(?<![\w-])" + re.escape(v) + r"(?![\w-])(?:$|[\s;])"))
+            for v in sorted(verbs, key=len, reverse=True)]
+
+
+_CLOUD_RISKY_RES = _verb_res(CLOUD_RISKY_VERBS)
+_CLOUD_REVIEW_RES = _verb_res(CLOUD_REVIEW_VERBS)
+_CLOUD_SECRET_RES = _verb_res(CLOUD_SECRET_VERBS)
+_CLOUD_WRITE_RES = _verb_res({"set", "unset", "create", "rotate", "update", "put", "add", "remove", "delete"})
+_CLOUD_SECRET_CTX_RE = re.compile(r"secret|token|credential|password|passw|key|env|appsettings|connection|auth|kubeconfig")
+
+
+def _first_verb(res, text: str) -> str | None:
+    return next((v for v, rx in res if rx.search(text)), None)
+
+
 def rule_cloud(args, seg, depth, ctx, extras, cmd):
     seg.info.network = True
     words = [a for a in args if not a.startswith("-")]
@@ -3266,11 +3254,9 @@ def rule_cloud(args, seg, depth, ctx, extras, cmd):
     ops_set = {"cp", "copy", "sync", "mv", "move", "push", "put", "upload", "import", "scp"}
     if ops_set & set(low):
         seg.info.upload = True
-    secret_ctx = any(re.search(r"secret|token|credential|password|passw|key|env|appsettings|connection|auth|kubeconfig", w) for w in low)
-    def _verb_in(verbs, text):
-        return any(re.search(r"(?:^|[\s:])(?:[\w-]+:)?(?<![\w-])" + re.escape(v) + r"(?![\w-])(?:$|[\s;])", text) for v in verbs)
+    secret_ctx = any(_CLOUD_SECRET_CTX_RE.search(w) for w in low)
     joined0 = " ".join(low)
-    if secret_ctx and _verb_in(CLOUD_SECRET_VERBS, joined0) and not _verb_in({"set", "unset", "create", "rotate", "update", "put", "add", "remove", "delete"}, joined0):
+    if secret_ctx and _first_verb(_CLOUD_SECRET_RES, joined0) and not _first_verb(_CLOUD_WRITE_RES, joined0):
         seg.info.secret = True
         acc.add(REVIEW, f"{cmd}: reads secrets/credentials")
     if cmd == "heroku":
@@ -3284,15 +3270,12 @@ def rule_cloud(args, seg, depth, ctx, extras, cmd):
             _absorb_into(seg, extras, analyze(shlex.join(words[1:]), depth + 1, ctx), "heroku run: ")
     if cmd == "supabase" and "reset" in low and "db" in low:
         acc.add(RISKY if "--linked" in args else REVIEW, "supabase db reset" + (" (linked remote database)" if "--linked" in args else ""))
-    joined = " " + " ".join(low) + " "
-    for v in sorted(CLOUD_RISKY_VERBS, key=len, reverse=True):
-        if re.search(r"(?:^|[\s:])(?:[\w-]+:)?(?<![\w-])" + re.escape(v) + r"(?![\w-])(?:$|[\s;])", joined.strip()):
-            acc.add(RISKY, f"{cmd} {v}: destructive cloud operation")
-            break
-    for v in sorted(CLOUD_REVIEW_VERBS, key=len, reverse=True):
-        if re.search(r"(?:^|[\s:])(?:[\w-]+:)?(?<![\w-])" + re.escape(v) + r"(?![\w-])(?:$|[\s;])", joined.strip()):
-            acc.add(REVIEW, f"{cmd} {v}: changes cloud resources")
-            break
+    v = _first_verb(_CLOUD_RISKY_RES, joined0)
+    if v:
+        acc.add(RISKY, f"{cmd} {v}: destructive cloud operation")
+    v = _first_verb(_CLOUD_REVIEW_RES, joined0)
+    if v:
+        acc.add(REVIEW, f"{cmd} {v}: changes cloud resources")
     for w in words:
         if is_sensitive(w):
             acc.add(RISKY, f"uploads sensitive file {w}")
@@ -4742,18 +4725,13 @@ for _n in ("pm-hibernate", "pm-suspend", "pm-suspend-hybrid", "hibernate", "susp
            "grub-mkconfig", "grub2-mkconfig", "update-grub", "update-grub2", "grub-set-default", "grub-reboot",
            "grub-editenv", "grub-bios-setup", "lilo", "elilo", "yaboot", "extlinux", "syslinux", "refind-install",
            "zipl", "kernel-install", "update-secureboot-policy", "shim-install",
-           "setenforce", "setsebool", "semanage", "aa-complain", "aa-enforce", "chcon", "fixfiles", "setfiles",
+           "chcon", "fixfiles", "setfiles",
            "semodule", "load_policy",
-           "mount", "umount", "losetup", "swapon", "swapoff", "resize2fs", "e2label", "xfs_admin", "xfs_growfs",
+           "losetup", "swapon", "swapoff", "resize2fs", "e2label", "xfs_admin", "xfs_growfs",
            "xfs_freeze", "fsfreeze", "ntfsfix", "ntfslabel", "fatlabel", "reiserfstune", "jfs_tune", "blkdeactivate",
            "iozone", "ntfs-3g", "sshfs", "curlftpfs", "guestmount", "virt-sysprep", "virt-resize", "virt-sparsify",
            "virt-p2v", "virt-v2v", "virt-rescue", "veritysetup", "integritysetup",
-           "ip", "ifconfig", "route", "brctl", "bridge", "tc", "iw", "iwconfig", "iwpriv", "ethtool", "nmcli", "ufw",
-           "firewall-cmd", "iptables", "ip6tables", "ebtables", "arptables", "nft", "ipset", "conntrack", "shorewall",
-           "shorewall6", "sysctl", "wg", "wg-quick", "netplan", "ifdown", "resolvconf", "networkctl", "wpa_cli",
-           "chronyc", "resolvectl",
-           "chkconfig", "at", "batch", "nginx", "apachectl", "httpd", "caddy", "rndc",
-           "nmap", "masscan", "zmap", "unicornscan", "netdiscover", "arp-scan", "arp-sweep", "naabu", "rustscan",
+           "resolvconf", "at", "batch", "nmap", "masscan", "zmap", "unicornscan", "netdiscover", "arp-scan", "arp-sweep", "naabu", "rustscan",
            "tcpdump", "tshark", "dumpcap", "wireshark", "ngrep", "netsniff-ng", "termshark", "aircrack-ng",
            "airbase-ng", "airodump-ng", "aireplay-ng", "airmon-ng", "wifite", "wifite2", "reaver", "bully", "hashcat",
            "john", "hydra", "medusa", "ncrack", "patator", "msfconsole", "msfvenom", "msfd", "msfrpc", "sqlmap",
@@ -4766,11 +4744,11 @@ for _n in ("pm-hibernate", "pm-suspend", "pm-suspend-hybrid", "hibernate", "susp
            "sqlninja", "xsstrike", "dalfox", "commix", "xsser", "beef-xss", "beef", "zaproxy", "owasp-zap",
            "burpsuite", "mitmproxy", "mitmdump", "sysdig", "bpftrace", "stap", "systemtap", "sn1per", "sparta",
            "srm", "wipe", "sfill", "sswap", "sdmem", "smem", "bcwipe", "scrub", "zerofree",
-           "stress", "stress-ng", "cpuburn", "stressapptest", "killall", "skill", "snice", "mknod",
+           "killall", "skill", "snice", "mknod",
            "ansible-playbook", "ansible-pull", "chef-client", "chef-solo", "salt", "salt-call",
            "git-daemon", "git-upload-pack", "git-receive-pack", "git-http-backend", "dnf-automatic", "dpkg-divert",
            "dpkg-statoverride", "xfs_copy", "xfs_io", "xfs_mkfile", "xfs_mdrestore", "xfs_quota", "xfs_scrub",
-           "xfs_spaceman", "xfs_fsr", "xfs_growfs", "timeshift"):
+           "xfs_spaceman", "xfs_fsr", "xfs_growfs"):
     SIMPLE[_n] = (REVIEW, f"{_n} changes system/configuration state or is security tooling")
 SIMPLE["at"] = (REVIEW, "schedules a job for later (at)")
 SIMPLE["batch"] = (REVIEW, "schedules a job for later (batch)")
@@ -4920,14 +4898,23 @@ WRAPPERS["arch"] = W("archskip", value_opts=frozenset({"-v", "--version", "-h", 
 WRAPPERS["envconsul"] = W("plain", REVIEW, "injects secrets into the command's environment (envconsul)",
                           frozenset({"-prefix", "-secret", "-config", "-consul", "-token", "-vault", "-sane", "-once", "-retry", "-interval", "-upcase", "-kill", "-timeout"}))
 WRAPPERS["chamber"] = W("secretwrap", REVIEW, "injects secrets into the command's environment (chamber exec)",
-                        frozenset({"--backend", "--region", "-b", "-s", "--service", "--num-retries", "--retry-delay" if False else "-q", "--quiet", "-c", "--config-backend" if False else "--debug"}))
+                        frozenset({"--backend", "-b", "--region", "-r", "--retries", "--min-throttle-delay", "--kms-key-alias", "--tag"}))
 WRAPPERS["aws-vault"] = W("secretwrap", REVIEW, "injects AWS credentials into the command's environment (aws-vault exec)",
-                          frozenset({"--backend", "-b", "--debug", "-d", "--prompt", "-p", "--mfa-token", "-m", "--mfa-serial", "-M", "--session-ttl", "--assume-role-ttl", "--no-session", "--region", "-r", "--json", "-j", "--version", "-v", "--help", "-h", "--profiles-dir", "--aws-home-dir" if False else "--cache-dir", "--cache-session", "--cache-server", "--cache", "--driver"}))
+                          frozenset({"--backend", "--prompt", "--keychain", "--pass-dir", "--pass-cmd", "--pass-prefix", "--file-dir", "--secret-service-collection", "--kwallet-folder", "--region", "--mfa-token", "-t", "--duration", "-d"}))
+# options of uv/poetry/pdm/hatch/rye/pipenv (global or `run`) whose value is the next word
+_RUNNER_VALUE_OPTS = frozenset({"--with", "--with-editable", "--with-requirements", "-p", "--python", "--package",
+                                "--extra", "--group", "--only-group", "--no-group", "--env-file", "--index",
+                                "--default-index", "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
+                                "--directory", "-C", "--project", "-P", "--cache-dir", "--config-file", "--color",
+                                "--index-strategy", "--keyring-provider", "--resolution", "--prerelease",
+                                "--exclude-newer", "--link-mode", "--python-platform", "--refresh-package",
+                                "--reinstall-package", "--upgrade-package", "--no-binary-package", "--no-build-package",
+                                "--allow-insecure-host", "-e", "--env", "-G", "--pyproject", "--python-version"})
 for _n in ("poetry", "uv", "pdm", "hatch", "rye", "pipenv"):
-    WRAPPERS[_n] = W("subrun", value_opts=frozenset({"-C", "--directory", "--project", "--python", "-p", "--quiet", "-v", "--verbose", "-n", "--no-interaction", "--cache-dir", "--index-url", "-i", "--extra-index-url", "--keyring-provider", "--lock", "--no-lock", "--env-file", "-e", "--profile", "-f", "--file", "--config", "-c" if False else "--plugin", "-P" if False else "--all-groups", "--group", "-G", "--no-root" if False else "--dev", "-D", "--prod", "--only", "--with", "--without", "-q", "--active", "--no-sync" if False else "--no-editable", "--editable", "--frozen", "--no-cache", "--color", "--no-color", "--progress", "--no-progress", "-o", "--output", "--format", "--json", "--pretty", "--top", "--sort", "--reverse", "--long", "--l", "--short", "--why", "--tree", "--invert", "--depth", "--all", "--deprecated", "--pre", "--prerelease", "--outdated", "--latest", "--upgrade", "--dry-run", "--diff", "--strict", "--no-strict", "--show", "--full", "--local", "--global", "--system", "--site", "--python", "--break-system-packages" if False else "--user" if False else "--allow-existing" if False else "--reinstall" if False else "--force" if False else "--verify" if False else "--hash" if False else "--generate" if False else "--types"}))
+    WRAPPERS[_n] = W("subrun", value_opts=_RUNNER_VALUE_OPTS)
 for _n in ("conda", "mamba", "micromamba"):
-    WRAPPERS[_n] = W("subrun", value_opts=frozenset({"-n", "--name", "-p", "--prefix", "-c", "--channel", "--env", "--root", "--override-channels" if False else "--file", "--platform", "-f" if False else "--prefix"}))
-WRAPPERS["mise"] = W("subrun", value_opts=frozenset({"-C", "--cd", "-p", "--profile", "--file", "-f", "--no-config" if False else "--tool", "-t", "--json", "--raw", "--global", "--local", "--cd"}))
+    WRAPPERS[_n] = W("subrun", value_opts=frozenset({"-n", "--name", "-p", "--prefix", "--cwd", "-c", "--channel", "--env", "--root", "--file", "--platform"}))
+WRAPPERS["mise"] = W("subrun", value_opts=frozenset({"-C", "--cd", "-E", "--env", "-p", "--profile", "--tool", "-t", "-j", "--jobs", "--output", "-o"}))
 WRAPPERS["asdf"] = W("subrun", value_opts=frozenset({"--plugin", "-p"}))
 
 ALIASES_PREFIX = {"python3.": "python", "python2.": "python2", "perl5": "perl", "ruby2": "ruby", "ruby3": "ruby",
@@ -4935,7 +4922,7 @@ ALIASES_PREFIX = {"python3.": "python", "python2.": "python2", "perl5": "perl", 
                   "mount.": "mount", "umount.": "mount", "fsck.": "fsck", "mkfs.": "mkfs", "mkfs-": "mkfs",
                   "iptables-": "iptables", "ip6tables-": "ip6tables", "ebtables-": "ebtables", "arptables-": "arptables",
                   "docker-": "docker", "podman-": "podman", "yum-": "yum", "dnf-": "dnf", "xfs_": "xfs_",
-                  "nix-": "nix", "pacman-": "pacman", "xbps-": "xbps", "gem": "gem", "go": "go"}
+                  "nix-": "nix", "pacman-": "pacman", "xbps-": "xbps"}
 
 
 def _alias(cmd: str) -> str:
@@ -5064,7 +5051,7 @@ for _n in SVC:
 _reg(("svc",), lambda a, s, d, c, e: rule_svc_flags(a, s, d, c, e, "svc"))
 for _n in ("chkconfig", "update-rc.d", "rc-update"):
     RULES[_n] = (lambda c: (lambda a, s, d, x, e: rule_chkc(a, s, d, x, e, c)))(_n)
-_reg(("nginx", "httpd", "apachectl"), lambda a, s, d, c, e: rule_webserver(a, s, d, c, e, "httpd"))
+_reg(("httpd", "apachectl"), lambda a, s, d, c, e: rule_webserver(a, s, d, c, e, "httpd"))
 RULES["nginx"] = lambda a, s, d, c, e: rule_webserver(a, s, d, c, e, "nginx")
 _reg(("caddy",), rule_caddy)
 _reg(("rndc",), rule_rndc)
@@ -5127,8 +5114,6 @@ _reg(("bleachbit",), lambda a, s, d, c, e: rule_cleaner(a, s, d, c, e, "bleachbi
 _reg(("update-alternatives",), rule_alt)
 for _n in ("date", "hwclock"):
     RULES[_n] = (lambda c: (lambda a, s, d, x, e: rule_clock(a, s, d, x, e, c)))(_n)
-RULES["setfacl"] = lambda a, s, d, c, e: rule_chattr(a, s, d, c, e, "setfacl")
-RULES["setfattr"] = lambda a, s, d, c, e: rule_chattr(a, s, d, c, e, "setfattr")
 _reg(("trust",), rule_trust)
 _reg(("certutil",), rule_certutil)
 _reg(("certbot",), rule_certbot)
@@ -5159,11 +5144,13 @@ for _n, (_review, _vo) in PKG_SUB.items():
 for _n, (_v, _why) in SIMPLE.items():
     RULES.setdefault(_n, (lambda v=_v, why=_why: (lambda a, s, d, x, e: (v, [why])))())
 RULES["xfs_"] = lambda a, s, d, c, e: (REVIEW, ["xfs tooling modifies filesystem state"])
+for _n in ("xfs_info", "xfs_logprint", "xfs_ncheck", "xfs_bmap", "xfs_estimate"):   # read-only
+    RULES[_n] = lambda a, s, d, c, e: (NOT_FLAGGED, [])
 
 
 def rule_multiplexer(args, seg, depth, ctx, extras, cmd):
     if cmd == "tmux":
-        if any(a in ("send-keys", "send", "paste-buffer", "load-buffer" if False else "send-prefix") for a in args):
+        if any(a in ("send-keys", "send", "paste-buffer", "send-prefix") for a in args):
             return REVIEW, ["sends keystrokes into a tmux pane"]
         rest, _ = _split_opts(args, {"-s", "-n", "-t", "-F", "-c", "-e", "-d", "-x", "-y", "-l", "-p", "-b", "-Z", "-I", "-P", "-T", "-w", "-h", "-L", "-U", "-X", "-A", "-D", "-E", "-N", "-R", "-S", "-v", "-2", "-8", "-C", "-f", "-r", "-a", "-q", "-M", "-g", "-o", "-u", "-i", "-J", "-H", "-W", "-k", "-z", "-m"})
         sub = rest[0] if rest else ""
@@ -5173,11 +5160,11 @@ def rule_multiplexer(args, seg, depth, ctx, extras, cmd):
                     _absorb_into(seg, extras, analyze(t, depth + 1, ctx), "tmux: ")
                     break
     if cmd == "screen":
-        if "-X" in args and any(a in ("stuff", "eval", "colon", "readbuf", "writebuf", "exec" if False else "at") for a in args):
+        if "-X" in args and any(a in ("stuff", "eval", "colon", "readbuf", "writebuf", "exec", "at") for a in args):
             return REVIEW, ["injects commands/keystrokes into a screen session"]
         f = flag_chars(args)
         if "d" in f and "m" in f:
-            rest, _ = _split_opts(args, {"-S", "-t", "-c", "-h", "-l", "-w", "-L", "-Logfile", "-U", "-A", "-e", "-T", "-n", "-q", "-r", "-R", "-x", "-p", "-s", "-v", "-i", "-o", "-O", "-C", "-j", "-k", "-f", "-X", "-ls", "-h", "-w", "-d", "-D", "-m", "-dmS" if False else "-S"})
+            rest, _ = _split_opts(args, {"-S", "-t", "-c", "-h", "-l", "-w", "-L", "-Logfile", "-U", "-A", "-e", "-T", "-n", "-q", "-r", "-R", "-x", "-p", "-s", "-v", "-i", "-o", "-O", "-C", "-j", "-k", "-f", "-X", "-ls", "-h", "-w", "-d", "-D", "-m", "-S"})
             cand = rest[1:] if len(rest) >= 2 and not (base(rest[0]) in WRAPPERS or base(rest[0]) in RULES or "/" in rest[0]) else rest
             if cand:
                 _absorb_into(seg, extras, analyze(shlex.join(cand), depth + 1, ctx), "screen: ")
@@ -5189,7 +5176,7 @@ RULES["screen"] = lambda a, s, d, c, e: rule_multiplexer(a, s, d, c, e, "screen"
 
 
 def rule_fuser(args, seg, depth, ctx, extras):
-    return (REVIEW, ["kills processes using a file/resource (fuser -k)"]) if any(a in ("-k", "--kill", "-K", "-S", "-s" if False else "-t", "-SIG") or a.startswith("-SIG") for a in args) else (NOT_FLAGGED, [])
+    return (REVIEW, ["kills processes using a file/resource (fuser -k)"]) if any(a in ("-k", "--kill", "-K", "-S", "-t", "-SIG") or a.startswith("-SIG") for a in args) else (NOT_FLAGGED, [])
 
 
 RULES["fuser"] = rule_fuser
@@ -5251,7 +5238,7 @@ def rule_lftp(args, seg, depth, ctx, extras):
     if has_opt(args, "u") or "--user" in args:
         seg.info.secret = True
         acc.add(REVIEW, "FTP credentials on the command line")
-    for k, v in _scan_opts(args, {"u": "creds", "e": "cmds", "p": "v"}, {"--user": "creds", "-e": "cmds", "--password" if False else "--port": "v"}):
+    for k, v in _scan_opts(args, {"u": "creds", "e": "cmds", "p": "v"}, {"--user": "creds", "-e": "cmds", "--port": "v"}):
         if k == "cmds" and re.search(r"\b(?:mirror|put|mput|reget|pget|rm|mrm|mv|rmdir|chmod|ln)\b", v):
             acc.add(REVIEW, "lftp -e transfers/modifies remote files")
             if re.search(r"\bmirror\b[^;]*\s-R\b|\b(?:put|mput)\b", v):
@@ -5274,8 +5261,6 @@ RULES["setfattr"] = lambda a, s, d, c, e: rule_chattr(a, s, d, c, e, "setfattr")
 RULES["nmcli"] = rule_nmcli
 RULES["lftp"] = rule_lftp
 RULES["bleachbit"] = lambda a, s, d, c, e: ((REVIEW, ["bleachbit deletes/shreds files"]) if any(x in ("-c", "--clean", "-s", "--shred", "-o", "--overwrite", "--wipe-free-space", "--delete") for x in a) else (NOT_FLAGGED, []))
-RULES["7z"] = lambda a, s, d, c, e: ((REVIEW, ["removes entries from an archive"]) if a and a[0] == "d" else rule_7z(a, s, d, c, e))
-RULES["heroku"] = lambda a, s, d, c, e: rule_cloud(a, s, d, c, e, "heroku")
 
 
 # ================================================================ public API
@@ -5283,7 +5268,7 @@ def classify(command: str) -> str:
     """Return 'RISKY', 'REVIEW' or 'NOT_FLAGGED' for one shell command line."""
     try:
         return analyze(command).verdict
-    except Exception as exc:  # fail safe: never silently pass something we could not analyze
+    except Exception:  # fail safe: never silently pass something we could not analyze
         return REVIEW
 
 
@@ -5297,7 +5282,6 @@ def classify_detailed(command: str) -> dict:
         return {"command": command, "verdict": REVIEW, "reasons": [f"classifier error: {exc.__class__.__name__}: {exc}"], "segments": []}
 
 
-# hook the alias lookup into the engine (defined earlier with plain dict lookups)
 # ======================================================================= CLI
 def _explain(cmd: str) -> str:
     d = classify_detailed(cmd)
