@@ -42,7 +42,25 @@ priv fn tokenize(text: str) -> Vec<str> fails { ParseError } {
             continue
         }
 
+        let tok_start: u64 = i
+        // Fast path: scan unquoted/unescaped token directly without touching scratch buffer
+        while i < n {
+            let ch: u8 = b[i]
+            if is_shlex_ws(ch) || is_shlex_punct(ch) || ch == '\\' || ch == '\'' || ch == '"' {
+                break
+            }
+            i += 1
+        }
+        if i == n || is_shlex_ws(b[i]) || is_shlex_punct(b[i]) {
+            tokens.push(slice_str(text, tok_start, i))
+            continue
+        }
+
+        // Slow path: token has quotes or escapes; seed buf with the plain prefix already scanned
         buf.clear()
+        if i > tok_start {
+            buf.push_bytes(b[tok_start..i])
+        }
         let quoted: bool = false
         while i < n {
             let ch: u8 = b[i]
@@ -61,48 +79,45 @@ priv fn tokenize(text: str) -> Vec<str> fails { ParseError } {
             if ch == '\'' {
                 quoted = true
                 i += 1
-                let found_end: bool = false
-                while i < n {
-                    if b[i] == '\'' {
-                        i += 1
-                        found_end = true
-                        break
+                let qstart: u64 = i
+                if bytes_find_byte_from(b, '\'', qstart) is .Some(qend) {
+                    if qend > qstart {
+                        buf.push_bytes(b[qstart..qend])
                     }
-                    buf.push_byte(b[i])
-                    i += 1
+                    i = qend + 1
+                    continue
                 }
-                if !found_end {
-                    fail ParseError {}
-                }
-                continue
+                fail ParseError {}
             }
             if ch == '"' {
                 quoted = true
                 i += 1
                 let found_end: bool = false
                 while i < n {
+                    let seg_start: u64 = i
+                    while i < n && b[i] != '"' && b[i] != '\\' { i += 1 }
+                    if i > seg_start {
+                        buf.push_bytes(b[seg_start..i])
+                    }
+                    if i >= n { break }
                     let dc: u8 = b[i]
                     if dc == '"' {
                         i += 1
                         found_end = true
                         break
                     }
-                    if dc == '\\' {
-                        i += 1
-                        if i >= n {
-                            fail ParseError {}
-                        }
-                        let esc: u8 = b[i]
-                        if esc == '"' || esc == '\\' {
-                            buf.push_byte(esc)
-                        } else {
-                            buf.push_byte('\\')
-                            buf.push_byte(esc)
-                        }
-                        i += 1
-                        continue
+                    // dc == '\\'
+                    i += 1
+                    if i >= n {
+                        fail ParseError {}
                     }
-                    buf.push_byte(dc)
+                    let esc: u8 = b[i]
+                    if esc == '"' || esc == '\\' {
+                        buf.push_byte(esc)
+                    } else {
+                        buf.push_byte('\\')
+                        buf.push_byte(esc)
+                    }
                     i += 1
                 }
                 if !found_end {
@@ -110,8 +125,13 @@ priv fn tokenize(text: str) -> Vec<str> fails { ParseError } {
                 }
                 continue
             }
-            buf.push_byte(ch)
-            i += 1
+            let pstart: u64 = i
+            while i < n && !is_shlex_ws(b[i]) && !is_shlex_punct(b[i]) && b[i] != '\\' && b[i] != '\'' && b[i] != '"' {
+                i += 1
+            }
+            if i > pstart {
+                buf.push_bytes(b[pstart..i])
+            }
         }
         if buf.len() > 0 || quoted {
             let s = buf.to_str() ?? ""
@@ -534,6 +554,51 @@ priv fn split_opts(args: [str], value_opts: [str]) -> (Vec<str>, Vec<str>) {
             let hit: Option<u64> = .None
             for k in 1..ab.len() {
                 if flag_bits_has(short, ab[k]) {
+                    hit = .Some(k)
+                    break
+                }
+            }
+            if hit is .Some(hk) {
+                if hk < ab.len() - 1 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        for j in i..n { rest.push(args[j].clone()) }
+        break
+    }
+    (rest, seen)
+}
+
+priv fn split_opts_pred(args: [str], is_long: str -> bool, is_short: u8 -> bool) -> (Vec<str>, Vec<str>) {
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    let seen: Vec<str> = Vec.with_capacity(4)
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..n { rest.push(args[j].clone()) }
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (lhs, has_eq, _) = partition_eq(a)
+            let is_val: bool = is_long(lhs)
+            seen.push(move lhs)
+            if is_val && !has_eq {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            seen.push(a.clone())
+            let hit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if is_short(ab[k]) {
                     hit = .Some(k)
                     break
                 }

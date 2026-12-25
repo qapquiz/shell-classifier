@@ -41,12 +41,10 @@ priv fn upper_byte(c: u8) -> u8 {
 priv fn to_lower_ascii(s: str) -> str {
     let b: [u8] = s
     let n: u64 = b.len()
-    let needs_change: bool = false
-    for i in 0..n {
-        if b[i] >= 'A' && b[i] <= 'Z' {
-            needs_change = true
-            break
-        }
+    let needs_change: bool = for i in 0..n {
+        if b[i] >= 'A' && b[i] <= 'Z' { break true }
+    } else {
+        false
     }
     if !needs_change { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(n)
@@ -59,12 +57,10 @@ priv fn to_lower_ascii(s: str) -> str {
 priv fn to_upper_ascii(s: str) -> str {
     let b: [u8] = s
     let n: u64 = b.len()
-    let needs_change: bool = false
-    for i in 0..n {
-        if b[i] >= 'a' && b[i] <= 'z' {
-            needs_change = true
-            break
-        }
+    let needs_change: bool = for i in 0..n {
+        if b[i] >= 'a' && b[i] <= 'z' { break true }
+    } else {
+        false
     }
     if !needs_change { return s.clone() }
     let out = std.bytes.Bytes.with_capacity(n)
@@ -135,12 +131,10 @@ priv fn bytes_find_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     let i: u64 = start
     while i <= limit {
         if hay[i] == first {
-            let ok: bool = true
-            for j in 1..nn {
-                if hay[i + j] != needle[j] {
-                    ok = false
-                    break
-                }
+            let ok: bool = for j in 1..nn {
+                if hay[i + j] != needle[j] { break false }
+            } else {
+                true
             }
             if ok { return .Some(i) }
         }
@@ -168,12 +162,10 @@ priv fn bytes_find_ci_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
     let i: u64 = start
     while i <= limit {
         if lower_byte(hay[i]) == first {
-            let ok: bool = true
-            for j in 1..nn {
-                if lower_byte(hay[i + j]) != lower_byte(needle[j]) {
-                    ok = false
-                    break
-                }
+            let ok: bool = for j in 1..nn {
+                if lower_byte(hay[i + j]) != lower_byte(needle[j]) { break false }
+            } else {
+                true
             }
             if ok { return .Some(i) }
         }
@@ -357,12 +349,10 @@ priv fn shlex_quote_into(mut out: std.bytes.Bytes, s: str) {
         out.push_str("''")
         return
     }
-    let safe: bool = true
-    for i in 0..b.len() {
-        if !is_shlex_safe_byte(b[i]) {
-            safe = false
-            break
-        }
+    let safe: bool = for i in 0..b.len() {
+        if !is_shlex_safe_byte(b[i]) { break false }
+    } else {
+        true
     }
     if safe {
         out.push_str(s)

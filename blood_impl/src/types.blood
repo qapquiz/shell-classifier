@@ -83,12 +83,10 @@ priv fn seg_add_many(mut seg: Segment, verdict: Verdict, reasons: Vec<str>) {
     }
     for r in reasons {
         if r.len() == 0 { continue }
-        let found: bool = false
-        for existing in seg.reasons {
-            if existing == r {
-                found = true
-                break
-            }
+        let found: bool = for existing in seg.reasons {
+            if existing == r { break true }
+        } else {
+            false
         }
         if !found {
             seg.reasons.push(r.clone())
@@ -130,10 +128,11 @@ pub struct Ctx {
     pub net_subst: bool = false
     pub secret_subst: bool = false
     pub ps_net: bool = false
+    pub detailed: bool = false
 }
 
-priv fn new_ctx() -> Ctx {
-    Ctx {}
+priv fn new_ctx(detailed: bool) -> Ctx {
+    Ctx { detailed }
 }
 
 pub struct Acc {
@@ -163,12 +162,10 @@ priv fn acc_add_many(mut acc: Acc, verdict: Verdict, reasons: Vec<str>) {
     }
     for r in reasons {
         if r.len() == 0 { continue }
-        let found: bool = false
-        for existing in acc.reasons {
-            if existing == r {
-                found = true
-                break
-            }
+        let found: bool = for existing in acc.reasons {
+            if existing == r { break true }
+        } else {
+            false
         }
         if !found {
             acc.reasons.push(r.clone())

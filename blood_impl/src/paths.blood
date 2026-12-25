@@ -2,6 +2,16 @@ namespace shell_classifier
 
 // Path classification and severity rules — pure byte-slice matchers, zero regex.
 
+priv fn needs_norm(p: str) -> bool {
+    let b: [u8] = p
+    let n: u64 = b.len()
+    if n == 0 { return false }
+    if is_ascii_space(b[0]) || is_ascii_space(b[n - 1]) || b[0] == '\'' || b[0] == '"' || b[n - 1] == '\'' || b[n - 1] == '"' { return true }
+    if b[0] == '$' && (bytes_starts_with(b, r"$HOME") || bytes_starts_with(b, r"${HOME}")) { return true }
+    if n > 1 && b[n - 1] == '/' { return true }
+    bytes_contains_str(b, "//")
+}
+
 priv fn norm(p: str) -> str {
     let b: [u8] = p
     let n: u64 = b.len()
@@ -163,7 +173,7 @@ priv fn is_block_device_norm(p: str) -> bool {
 }
 
 priv fn is_block_device(p: str) -> bool {
-    is_block_device_norm(norm(p))
+    if needs_norm(p) { is_block_device_norm(norm(p)) } else { is_block_device_norm(p) }
 }
 
 priv fn is_null_device_norm(p: str) -> bool {
@@ -220,7 +230,7 @@ priv fn is_critical_file_norm(p: str) -> bool {
 }
 
 priv fn is_critical_file(p: str) -> bool {
-    is_critical_file_norm(norm(p))
+    if needs_norm(p) { is_critical_file_norm(norm(p)) } else { is_critical_file_norm(p) }
 }
 
 priv fn is_top_system_dir_norm(p: str) -> bool {
@@ -241,7 +251,7 @@ priv fn is_temp_norm(p: str) -> bool {
 }
 
 priv fn is_temp(p: str) -> bool {
-    is_temp_norm(norm(p))
+    if needs_norm(p) { is_temp_norm(norm(p)) } else { is_temp_norm(p) }
 }
 
 // Strip optional (~|/home/[^/]+|/root) prefix before "/."
@@ -539,7 +549,7 @@ priv fn is_sensitive_norm(p: str) -> bool {
 }
 
 priv fn is_sensitive(p: str) -> bool {
-    is_sensitive_norm(norm(p))
+    if needs_norm(p) { is_sensitive_norm(norm(p)) } else { is_sensitive_norm(p) }
 }
 
 priv fn is_stream_target(p: str) -> bool {

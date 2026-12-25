@@ -622,12 +622,13 @@ priv fn rule_parted_like(args: [str], cmd: str) -> (Verdict, Vec<str>) {
         }
     }
     if flags.len() > 0 && ops.len() <= 1 {
-        let all_ro: bool = true
-        for fl in flags {
+        let all_ro: bool = for fl in flags {
             match fl {
                 "-l" | "--list" | "-d" | "--dump" | "-p" | "--print" | "-h" | "--help" | "-v" | "--version" | "-n" | "--no-act" | "--show-size" | "--show-geometry" | "--list-types" | "-g" | "-T" | "-i" | "--info" | "--verify" | "-V" | "/help" | "-?" | "--usage" | "--summary" | "--show-ptable" | "-s" | "--script" | "-m" | "--machine" | "--get-first-lba" | "--get-last-lba" | "--get-alignment" | "--invalidate" => (),
-                _ => { all_ro = false; break },
+                _ => break false,
             }
+        } else {
+            true
         }
         if all_ro { return (.NotFlagged, []) }
     }
@@ -954,9 +955,10 @@ priv fn rule_firewall(args: [str], cmd: str) -> (Verdict, Vec<str>) {
     let cb: [u8] = cmd
     if bytes_starts_with(cb, "iptables") || bytes_starts_with(cb, "ip6tables") || bytes_starts_with(cb, "ebtables") || bytes_starts_with(cb, "arptables") {
         if args.len() > 0 {
-            let all_ro: bool = true
-            for a in args {
-                if !is_ipt_read_flag(a) { all_ro = false; break }
+            let all_ro: bool = for a in args {
+                if !is_ipt_read_flag(a) { break false }
+            } else {
+                true
             }
             if all_ro { return (.NotFlagged, []) }
         }
@@ -1299,7 +1301,7 @@ priv fn rule_certbot(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mu
             let (_, has_eq, v) = partition_eq(a)
             if has_eq && v.len() > 0 {
                 let r = analyze(v, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "certbot hook: ")
+                absorb_into(mut seg, mut extras, move r, "certbot hook: ", ctx.detailed)
             }
         } else {
             match a {

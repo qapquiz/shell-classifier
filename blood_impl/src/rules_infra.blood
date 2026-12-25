@@ -35,7 +35,7 @@ priv fn rule_git(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
                 if nb.len() > 0 && nb[0] == '!' {
                     acc_add(mut acc, .Review, "defines a git alias that runs a shell command")
                     let r = analyze(slice_str(sargs[k + 1], 1, nb.len()), depth + 1, mut ctx)
-                    absorb_into(mut seg, mut extras, move r, "git alias: ")
+                    absorb_into(mut seg, mut extras, move r, "git alias: ", ctx.detailed)
                 }
             }
             let cfg_keys: [str; 20] = [
@@ -52,10 +52,11 @@ priv fn rule_git(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
             }
         }
     } else if sub == "push" {
-        let refspec_force: bool = false
-        for a in ops {
+        let refspec_force: bool = for a in ops {
             let ab: [u8] = a
-            if ab.len() > 0 && (ab[0] == '+' || ab[0] == ':') { refspec_force = true; break }
+            if ab.len() > 0 && (ab[0] == '+' || ab[0] == ':') { break true }
+        } else {
+            false
         }
         if has_opt_list(sargs, ["f", "d", "D"]) || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--delete") || slice_contains_str(sargs, "--mirror") || refspec_force {
             acc_add(mut acc, .Review, "git push --force/--delete overwrites remote history")
@@ -72,9 +73,10 @@ priv fn rule_git(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
         if has_short_flag(sargs, 'f') || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--discard-changes") {
             acc_add(mut acc, .Review, "git $sub --force discards local changes")
         } else if sub == "checkout" {
-            let has_file_op: bool = false
-            for a in ops {
-                if a == "." || a == ".." || is_git_file_like(a) { has_file_op = true; break }
+            let has_file_op: bool = for a in ops {
+                if a == "." || a == ".." || is_git_file_like(a) { break true }
+            } else {
+                false
             }
             if slice_contains_str(sargs, "--") || ops.len() >= 2 || has_file_op {
                 acc_add(mut acc, .Review, "git checkout of file paths discards local changes")
@@ -280,7 +282,7 @@ priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ct
     if pos.len() >= 2 {
         let inner_cmd = shlex_join(pos.view_of()[1..pos.len()])
         let r = analyze(inner_cmd, depth + 1, mut ctx)
-        absorb_into(mut seg, mut extras, move r, "docker run: ")
+        absorb_into(mut seg, mut extras, move r, "docker run: ", ctx.detailed)
     }
 }
 
@@ -298,7 +300,7 @@ priv fn rule_docker(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut
         if inner.len() >= 2 {
             seg_add_one(mut seg, .Review, "runs a command inside a container")
             let r = analyze(shlex_join(inner.view_of()[1..inner.len()]), depth + 1, mut ctx)
-            absorb_into(mut seg, mut extras, move r, "docker exec: ")
+            absorb_into(mut seg, mut extras, move r, "docker exec: ", ctx.detailed)
         }
     } else if sub == "compose" {
         let sub2: str = if sargs.len() > 0 { sargs[0].clone() } else { "" }
@@ -309,7 +311,7 @@ priv fn rule_docker(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut
             if flags.len() >= 2 {
                 seg_add_one(mut seg, .Review, "runs a command inside a container")
                 let r = analyze(shlex_join(flags[1..flags.len()]), depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "docker compose exec: ")
+                absorb_into(mut seg, mut extras, move r, "docker compose exec: ", ctx.detailed)
             }
         } else if (sub2 == "down" || sub2 == "rm") && (slice_contains_str(flags, "-v") || slice_contains_str(flags, "--volumes")) {
             acc_add(mut acc, .Review, "$cmd compose $sub2 -v removes named volumes")
@@ -475,13 +477,15 @@ priv fn rule_cloud(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut 
     if secret_ctx {
         let sec_verbs: [str; 26] = ["show", "list", "ls", "get", "print", "reveal", "export", "dump", "fetch", "download", "view", "decode", "token", "credentials", "password", "secret", "secrets", "appsettings", "env", "keys", "access-token", "connection-strings", "bootstrap", "pull", "whoami", "show"]
         let mut_verbs: [str; 9] = ["set", "unset", "create", "rotate", "update", "put", "add", "remove", "delete"]
-        let has_sec_v: bool = false
-        for v in sec_verbs {
-            if cloud_has_verb(joined, v) { has_sec_v = true; break }
+        let has_sec_v: bool = for v in sec_verbs {
+            if cloud_has_verb(joined, v) { break true }
+        } else {
+            false
         }
-        let has_mut_v: bool = false
-        for v in mut_verbs {
-            if cloud_has_verb(joined, v) { has_mut_v = true; break }
+        let has_mut_v: bool = for v in mut_verbs {
+            if cloud_has_verb(joined, v) { break true }
+        } else {
+            false
         }
         if has_sec_v && !has_mut_v {
             seg.info.secret = true
@@ -490,9 +494,10 @@ priv fn rule_cloud(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut 
     }
 
     if cmd == "heroku" {
-        let has_config_sub: bool = false
-        for w in low {
-            if bytes_starts_with(w, "config:") { has_config_sub = true; break }
+        let has_config_sub: bool = for w in low {
+            if bytes_starts_with(w, "config:") { break true }
+        } else {
+            false
         }
         if vec_contains_str(low, "config") && !has_config_sub {
             seg.info.secret = true
@@ -504,7 +509,7 @@ priv fn rule_cloud(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut 
         if low.len() > 0 && low[0] == "run" && words.len() > 1 {
             seg_add_one(mut seg, .Review, "runs a command on a Heroku dyno")
             let r = analyze(shlex_join(words.view_of()[1..words.len()]), depth + 1, mut ctx)
-            absorb_into(mut seg, mut extras, move r, "heroku run: ")
+            absorb_into(mut seg, mut extras, move r, "heroku run: ", ctx.detailed)
         }
     }
     if cmd == "supabase" && vec_contains_str(low, "reset") && vec_contains_str(low, "db") {
@@ -954,7 +959,7 @@ priv fn rule_multiplexer(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx
                     for i in 1..rest.len() {
                         if has_whitespace(rest[i]) {
                             let r = analyze(rest[i], depth + 1, mut ctx)
-                            absorb_into(mut seg, mut extras, move r, "tmux: ")
+                            absorb_into(mut seg, mut extras, move r, "tmux: ", ctx.detailed)
                             break
                         }
                     }
@@ -980,7 +985,7 @@ priv fn rule_multiplexer(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx
             } else { 0 }
             if cand_start < rest.len() {
                 let r = analyze(shlex_join(rest.view_of()[cand_start..rest.len()]), depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "screen: ")
+                absorb_into(mut seg, mut extras, move r, "screen: ", ctx.detailed)
             }
         }
     }

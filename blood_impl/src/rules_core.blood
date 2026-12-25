@@ -354,7 +354,7 @@ priv fn rule_find(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut e
                     for c in cmd {
                         if c == "{}" { sub_cmd.push(root.clone()) } else { sub_cmd.push(c.clone()) }
                     }
-                    let (s2, ex2) = classify_segment(sub_cmd.view_of(), depth + 1, mut ctx)
+                    let (s2, ex2) = classify_segment(sub_cmd.view_of(), depth + 1, mut ctx, ctx.detailed)
                     extras.append_move(move ex2)
                     union_info(mut seg.info, s2.info)
                     let prefixed: Vec<str> = Vec.with_capacity(s2.reasons.len())
@@ -615,13 +615,11 @@ priv fn rule_rsync(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
                 seg.info.upload = true
             }
         }
-        let has_del: bool = false
-        for a in args {
+        let has_del: bool = for a in args {
             let ab: [u8] = a
-            if a == "--delete" || bytes_starts_with(ab, "--delete") {
-                has_del = true
-                break
-            }
+            if a == "--delete" || bytes_starts_with(ab, "--delete") { break true }
+        } else {
+            false
         }
         if has_del {
             let p = norm(dest)
@@ -810,12 +808,13 @@ priv fn rule_kill(args: [str]) -> (Verdict, Vec<str>) {
 
 priv fn rule_pkill(args: [str]) -> (Verdict, Vec<str>) {
     if args.len() > 0 {
-        let all_info: bool = true
-        for a in args {
+        let all_info: bool = for a in args {
             match a {
                 "-l" | "--list" | "-V" | "--version" | "-h" | "--help" => (),
-                _ => { all_info = false; break },
+                _ => break false,
             }
+        } else {
+            true
         }
         if all_info { return (.NotFlagged, []) }
     }
@@ -1045,7 +1044,7 @@ priv fn rule_awk(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
                         acc_add(mut acc, .Review, "awk program runs a shell command")
                         let inner = slice_str(prog, k2 + 1, qend)
                         let r = analyze(inner, depth + 1, mut ctx)
-                        absorb_into(mut seg, mut extras, move r, "awk system(): ")
+                        absorb_into(mut seg, mut extras, move r, "awk system(): ", ctx.detailed)
                     }
                 }
             }

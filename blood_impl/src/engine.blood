@@ -124,13 +124,11 @@ priv fn extract_substitutions(text: str, depth: u64, mut ctx: Ctx, mut nested: V
     let b: [u8] = text
     let n: u64 = b.len()
     // Fast path: if no '$', '`', or '(' in text, nothing to substitute!
-    let has_trigger: bool = false
-    for k in 0..n {
+    let has_trigger: bool = for k in 0..n {
         let ch: u8 = b[k]
-        if ch == '$' || ch == '`' || ch == '(' {
-            has_trigger = true
-            break
-        }
+        if ch == '$' || ch == '`' || ch == '(' { break true }
+    } else {
+        false
     }
     if !has_trigger {
         return text.clone()
@@ -235,28 +233,35 @@ priv fn finish_result(move res: AnalysisResult) -> AnalysisResult {
     res
 }
 
-priv fn absorb_into(mut seg: Segment, mut extras: Vec<Segment>, move r: AnalysisResult, prefix: str) {
+priv fn absorb_into(mut seg: Segment, mut extras: Vec<Segment>, move r: AnalysisResult, prefix: str, detailed: bool) {
     let had_segs: bool = r.segments.len() > 0
     let r_verdict: Verdict = r.verdict
     let r_info: SegInfo = r.info
     for s in move r.segments {
         let mut_s = s
-        mut_s.text = "${prefix}${mut_s.text}"
-        let new_reasons: Vec<str> = Vec.with_capacity(mut_s.reasons.len())
-        for x in mut_s.reasons {
-            new_reasons.push("${prefix}${x}")
+        if detailed {
+            mut_s.text = "${prefix}${mut_s.text}"
+            let new_reasons: Vec<str> = Vec.with_capacity(mut_s.reasons.len())
+            for x in mut_s.reasons {
+                new_reasons.push("${prefix}${x}")
+            }
+            mut_s.reasons = new_reasons
         }
-        mut_s.reasons = new_reasons
         extras.push(move mut_s)
     }
     union_info(mut seg.info, r_info)
     if r.reasons.len() > 0 && !had_segs {
-        let new_reasons: Vec<str> = Vec.with_capacity(r.reasons.len())
-        for x in r.reasons {
-            new_reasons.push("${prefix}${x}")
+        let new_reasons: Vec<str> = if detailed {
+            let nr: Vec<str> = Vec.with_capacity(r.reasons.len())
+            for x in r.reasons {
+                nr.push("${prefix}${x}")
+            }
+            nr
+        } else {
+            r.reasons
         }
         extras.push(Segment {
-            text: "${prefix}(nested)",
+            text: if detailed { "${prefix}(nested)" } else { "" },
             cmd: "",
             verdict: r_verdict,
             reasons: new_reasons,
@@ -392,8 +397,8 @@ priv fn lookup_rule_name(cmd: str, declined: bool) -> Option<str> {
     .None
 }
 
-priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx) -> (Segment, Vec<Segment>) {
-    let seg = Segment { text: shlex_join(tokens) }
+priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: bool) -> (Segment, Vec<Segment>) {
+    let seg = Segment { text: if need_text { shlex_join(tokens) } else { "" } }
     let extras: Vec<Segment> = []
     let (words0, redirs) = split_redirects(tokens)
     for (is_write, path) in redirs {
@@ -625,8 +630,19 @@ priv fn apply_chain_rules(mut groups: Vec<Vec<Segment>>) {
     }
 }
 
+priv fn tokens_have_db_pipe(tokens: [str]) -> bool {
+    let has_pipe: bool = false
+    let has_db: bool = false
+    for t in tokens {
+        if is_pipe_sep(t) { has_pipe = true }
+        else if is_db_client(base_cmd(t)) { has_db = true }
+    }
+    has_pipe && has_db
+}
+
 priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResult {
     let res = new_analysis_result()
+    let need_text: bool = ctx.detailed || tokens_have_db_pipe(tokens)
     let groups: Vec<Vec<Segment>> = []
     let group: Vec<Segment> = []
     let group_extras: Vec<Vec<Segment>> = []
@@ -638,7 +654,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
         let t = tokens[i]
         if t == "(" {
             if seg_toks.len() > 0 {
-                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx)
+                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx, need_text)
                 let mut_s = s
                 mut_s.pipeline = groups.len()
                 group.push(move mut_s)
@@ -660,11 +676,16 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
             let inner = tokens[(i + 1)..inner_end]
             let r = analyze_tokens(inner, depth + 1, mut ctx)
             let r_verdict: Verdict = r.verdict
-            let sub_reasons: Vec<str> = Vec.with_capacity(r.reasons.len())
-            for x in r.reasons { sub_reasons.push("subshell: $x") }
+            let sub_reasons: Vec<str> = if ctx.detailed {
+                let sr: Vec<str> = Vec.with_capacity(r.reasons.len())
+                for x in r.reasons { sr.push("subshell: $x") }
+                sr
+            } else {
+                []
+            }
             let r_info = r.info.clone()
             result_absorb(mut res, move r)
-            let pseudo_text = "( ${shlex_join(inner)} )"
+            let pseudo_text = if need_text { "( ${shlex_join(inner)} )" } else { "" }
             let pseudo = Segment {
                 text: pseudo_text,
                 cmd: "",
@@ -680,7 +701,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
         }
         if t == ")" {
             if seg_toks.len() > 0 {
-                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx)
+                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx, need_text)
                 let mut_s = s
                 mut_s.pipeline = groups.len()
                 group.push(move mut_s)
@@ -692,7 +713,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
         }
         if is_chain_sep(t) {
             if seg_toks.len() > 0 {
-                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx)
+                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx, need_text)
                 let mut_s = s
                 mut_s.pipeline = groups.len()
                 group.push(move mut_s)
@@ -707,7 +728,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
         }
         if is_pipe_sep(t) {
             if seg_toks.len() > 0 {
-                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx)
+                let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx, need_text)
                 let mut_s = s
                 mut_s.pipeline = groups.len()
                 group.push(move mut_s)
@@ -722,7 +743,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
     }
 
     if seg_toks.len() > 0 {
-        let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx)
+        let (s, extras) = classify_segment(seg_toks.view_of(), depth, mut ctx, need_text)
         let mut_s = s
         mut_s.pipeline = groups.len()
         group.push(move mut_s)
@@ -813,12 +834,12 @@ pub fn analyze(command: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
 }
 
 pub fn classify(command: str) -> Verdict {
-    let ctx = new_ctx()
+    let ctx = new_ctx(false)
     analyze(command, 0, mut ctx).verdict
 }
 
 pub fn classify_detailed(command: str) -> Detail {
-    let ctx = new_ctx()
+    let ctx = new_ctx(true)
     let r = analyze(command, 0, mut ctx)
     let segs: Vec<DetailSeg> = Vec.with_capacity(r.segments.len())
     for s in move r.segments {

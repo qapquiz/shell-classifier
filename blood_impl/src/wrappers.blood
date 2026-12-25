@@ -1,6 +1,7 @@
 namespace shell_classifier
 
 // Wrapper unwrapping (sudo, su, ssh, eval, xargs, env, timeout, shells, interpreters, etc.)
+// Zero-allocation table lookup via compiled match dispatch.
 
 @derive(Copy, Eq)
 pub enum WrapKind {
@@ -31,13 +32,11 @@ pub enum WrapKind {
     Plain
 }
 
+@derive(Copy, Eq)
 pub struct WrapperSpec {
     pub kind: WrapKind
     pub floor: Verdict = .NotFlagged
-    pub reason: str = ""
-    pub value_opts: Vec<str> = []
     pub skip_pos: u64 = 0
-    pub inline: Vec<str> = []
 }
 
 priv fn has_wrapper(cmd: str) -> bool {
@@ -50,104 +49,212 @@ priv fn has_wrapper(cmd: str) -> bool {
 
 priv fn lookup_wrapper(cmd: str) -> Option<WrapperSpec> {
     if is_shell(cmd) {
-        return .Some(WrapperSpec {
-            kind: .Shell,
-            value_opts: ["-o", "--rcfile", "--init-file", "-O"],
-            inline: ["-c"],
-        })
+        return .Some(WrapperSpec { kind: .Shell })
     }
     match cmd {
-        "sudo" => .Some(WrapperSpec {
-            kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (sudo)",
-            value_opts: ["-u", "--user", "-g", "--group", "-h", "--host", "-C", "--close-from", "-D", "--chdir", "-R", "--chroot", "-T", "--command-timeout", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user"],
-        }),
-        "sudoedit" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "edits files with elevated privileges (sudoedit)" }),
-        "doas" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (doas)", value_opts: ["-u", "--user", "-C", "--config", "-L"] }),
-        "pkexec" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (pkexec)", value_opts: ["--user", "-u", "--disable-internal-agent"] }),
-        "run0" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (run0)", value_opts: ["--user", "--group", "--unit", "--property", "--shell", "--quiet", "--no-ask-password", "--nice", "--cpu-affinity"] }),
-        "nsenter" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "enters another process's namespaces (nsenter)", value_opts: ["-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd", "-r", "--root", "-W", "--wdns", "--preservenamespaces"] }),
-        "unshare" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs in new namespaces (unshare)", value_opts: ["--map-user", "--map-group", "--map-auto-user", "--setgroups", "--root", "-R", "--wd", "-w", "--propagation"] }),
-        "chroot" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with a different root filesystem (chroot)", value_opts: ["--userspec", "-u", "--user", "-g", "--groups", "--skip-chdir"], skip_pos: 1 }),
-        "systemd-nspawn" => .Some(WrapperSpec {
-            kind: .Sudo, floor: .Review, reason: "runs a command inside a container (systemd-nspawn)",
-            value_opts: ["-D", "--directory", "--image", "-i", "--machine", "-M", "--uuid", "--bind", "-B", "--tmpfs", "--overlay", "--ro-bind", "--network-interface", "--network-macvlan", "--network-bridge", "--network-veth", "--port", "-p", "--private-users-ownership", "-u", "--user", "--hostname", "--unit", "-U", "--property", "--slice", "--setenv", "-E", "--bind-user", "--kill-signal", "--settings-override", "--load-credential", "--set-credential", "--chdir", "--cap", "--drop-capability", "--system-call-filter", "--resolv-conf", "--timezone", "--rlimit", "--oom-score-adjust", "--inaccessible", "--pivot-root"],
-        }),
-        "su" => .Some(WrapperSpec { kind: .Su, floor: .Review, reason: "switches user (su)", value_opts: ["-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-c", "--command"] }),
-        "runuser" => .Some(WrapperSpec { kind: .Runuser, floor: .Review, reason: "runs a command as another user (runuser)", value_opts: ["-u", "--user", "-g", "--group", "-G", "--supp-group", "-c", "--command", "-s", "--shell", "-w", "--whitelist-environment"] }),
-        "sg" => .Some(WrapperSpec { kind: .Sg, floor: .Review, reason: "runs a command under another group (sg)", value_opts: ["-c", "--command"] }),
-        "newgrp" => .Some(WrapperSpec { kind: .Su, floor: .Review, reason: "switches group (newgrp)", value_opts: ["-l", "--login"] }),
-        "machinectl" => .Some(WrapperSpec { kind: .Machinectl, floor: .Review, reason: "enters a container (machinectl shell)", value_opts: ["-M", "--machine", "-p", "--property", "-H", "--host", "--kill-who", "--signal", "-s", "--uid", "-U", "-E", "--setenv", "--working-directory"] }),
-        "sshpass" => .Some(WrapperSpec { kind: .Plain, floor: .Review, reason: "password supplied on the command line (sshpass)", value_opts: ["-p", "--password", "-P", "--prompt", "-e", "--env-number", "-f", "--file", "-v"] }),
-        "ssh" => .Some(WrapperSpec {
-            kind: .Ssh,
-            value_opts: ["-i", "--identity-file", "-F", "--config", "-p", "--port", "-l", "--login", "-J", "--jump", "-o", "--option", "-D", "-L", "-R", "-b", "--bind-address", "-c", "--cipher", "-e", "--escape", "-m", "--mac", "-S", "-W", "-w", "-B", "-I", "-E", "--user", "--host-key-algorithms", "--proxy", "--ssh-option", "--certificate-file", "--ca", "--remote-command", "-Q", "-O"],
-        }),
-        "ansible" => .Some(WrapperSpec {
-            kind: .Ansible, floor: .Review, reason: "runs a module on remote hosts (ansible)",
-            value_opts: ["-i", "--inventory-file", "-m", "--module-name", "-a", "--args", "-u", "--user", "--become-user", "--become-method", "-e", "--extra-vars", "-f", "--forks", "-l", "--limit", "-t", "--tags", "--skip-tags", "--private-key", "--connection", "-c", "--timeout", "-T", "--vault-id", "--vault-password-file", "--ssh-common-args", "--ssh-extra-args", "--tree"],
-        }),
+        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "systemd-nspawn" => .Some(WrapperSpec { kind: .Sudo, floor: .Review }),
+        "chroot" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, skip_pos: 1 }),
+        "su" | "newgrp" => .Some(WrapperSpec { kind: .Su, floor: .Review }),
+        "runuser" => .Some(WrapperSpec { kind: .Runuser, floor: .Review }),
+        "sg" => .Some(WrapperSpec { kind: .Sg, floor: .Review }),
+        "machinectl" => .Some(WrapperSpec { kind: .Machinectl, floor: .Review }),
+        "sshpass" | "npx" | "bunx" | "uvx" | "pnpx" | "envconsul" => .Some(WrapperSpec { kind: .Plain, floor: .Review }),
+        "ssh" => .Some(WrapperSpec { kind: .Ssh }),
+        "ansible" => .Some(WrapperSpec { kind: .Ansible, floor: .Review }),
         "eval" => .Some(WrapperSpec { kind: .Eval }),
-        "env" => .Some(WrapperSpec { kind: .Env, value_opts: ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"] }),
-        "nohup" | "setsid" | "command" | "builtin" | "busybox" | "toybox" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" => .Some(WrapperSpec { kind: .Plain }),
-        "time" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-o", "--output", "-f", "--format"] }),
-        "nice" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-n", "--adjustment"] }),
-        "ionice" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"] }),
-        "taskset" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-c", "--cpu-list", "-p", "--pid", "-a", "--all-tasks"] }),
-        "chrt" => .Some(WrapperSpec { kind: .Chrt, value_opts: ["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline", "-p", "--pid"] }),
-        "flock" => .Some(WrapperSpec { kind: .Flock, value_opts: ["-w", "--wait", "-E", "--conflict-exit-code", "-c", "--command"] }),
-        "script" => .Some(WrapperSpec { kind: .Flock, value_opts: ["-O", "--log-limit", "-c", "--command", "--log-in", "--log-out"] }),
-        "stdbuf" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-i", "--input", "-o", "--output", "-e", "--error"] }),
-        "timeout" => .Some(WrapperSpec { kind: .Timeout, value_opts: ["-s", "--signal", "-k", "--kill-after"] }),
-        "watch" => .Some(WrapperSpec { kind: .Watch, value_opts: ["-n", "--interval"] }),
-        "strace" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-o", "--output", "-e", "--expr", "-p", "--attach", "-s", "--string-limit", "-u", "--user", "-b", "--detach-on", "-E", "--env", "-A", "--output-separately", "-O", "--output-pids"] }),
-        "ltrace" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-e", "--expr", "-o", "--output", "-p", "--pid", "-s", "--limit", "-n", "--indent"] }),
-        "valgrind" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--suppressions", "--log-file", "--xml-file", "--log-socket", "--child-command-line"] }),
+        "env" => .Some(WrapperSpec { kind: .Env }),
+        "nohup" | "setsid" | "command" | "builtin" | "busybox" | "toybox" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "time" | "nice" | "stdbuf" | "valgrind" | "unbuffer" | "exec" | "bwrap" | "firejail" | "systemd-run" => .Some(WrapperSpec { kind: .Plain }),
+        "ionice" | "taskset" | "strace" | "ltrace" => .Some(WrapperSpec { kind: .PidOrPlain }),
+        "chrt" => .Some(WrapperSpec { kind: .Chrt }),
+        "flock" | "script" => .Some(WrapperSpec { kind: .Flock }),
+        "timeout" => .Some(WrapperSpec { kind: .Timeout }),
+        "watch" => .Some(WrapperSpec { kind: .Watch }),
         "perf" => .Some(WrapperSpec { kind: .Perf }),
-        "unbuffer" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-P", "--prefix"] }),
-        "exec" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-a", "--name"] }),
-        "arch" => .Some(WrapperSpec { kind: .Archskip, value_opts: ["-v", "--version", "-h", "--help"] }),
+        "arch" => .Some(WrapperSpec { kind: .Archskip }),
         "setarch" | "linux32" | "linux64" => .Some(WrapperSpec { kind: .Plain, skip_pos: 1 }),
-        "proot" => .Some(WrapperSpec { kind: .Proot, value_opts: ["-r", "--rootfs", "-R", "--rootfs-id", "-b", "--bind", "-B", "--bind-id", "-w", "--cwd", "-i", "--change-id", "-u", "--user-id", "-g", "--group-id", "-q", "--qemu", "-k", "--kernel-release"] }),
-        "bwrap" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--bind", "-b", "--bind-try", "--dev-bind", "--dev-bind-try", "--ro-bind", "--ro-bind-try", "--proc", "--dev", "--tmpfs", "--mqueue", "--dir", "--file", "--bind-data", "--ro-bind-data", "--symlink", "--chdir", "--setenv", "--unsetenv", "--chmod", "--size", "--args", "--log-level", "--log-file", "--block-fd", "--info-fd", "--json-status-fd", "--userns-block-fd", "--seccomp-fd", "--add-seccomp-fd", "--cap-bound", "--hostname", "--uid", "--gid"] }),
-        "firejail" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--profile", "--ignore", "--bandwidth", "--nice", "--cpu", "--env", "--ip", "--net", "--netmask", "--defaultgw", "--dns", "--hostname", "--hosts-file", "--name", "--x11", "--dbus", "--protocol", "--shell", "--join", "--join-or-start", "--timeout", "--rlimit", "--output", "--tmpfs", "--bind", "--mnt", "--overlay", "--whitelist", "--blacklist", "--read-only", "--read-write", "--noexec", "--private-etc", "--private-bin", "--private-lib", "--private-opt", "--private-srv", "--private-var", "--private-run", "--private-dev", "--private-tmp", "--fsfilter", "--caps", "--seccomp", "--trace", "--appimage", "--include", "--postexec", "--or", "--and", "--not", "--wait", "--shutdown", "--tree", "--list", "--top", "--netstats", "--audit", "--debug"] }),
-        "parallel" => .Some(WrapperSpec { kind: .Parallel, value_opts: ["-j", "--jobs", "-n", "--max-lines", "-d", "--delimiter", "-E", "-s", "--block-size", "-L", "--max-args", "--results", "-a", "--arg-file", "--workdir", "--tmpdir", "--timeout", "--retries", "--delay", "--joblog", "--memfree", "--memsuspend", "--nice", "--tagstring", "-S", "--sshlogin", "--sshloginfile", "--return", "--basefile", "--env", "--colsep", "--arg-sep", "--recend", "--recstart", "--shard", "--group", "--halt-on-error", "--halt", "--header", "-P", "--profile"] }),
-        "xargs" => .Some(WrapperSpec { kind: .Xargs, value_opts: ["-n", "--max-args", "-d", "--delimiter", "-E", "-s", "--max-chars", "-L", "--max-lines", "-P", "--max-procs", "-a", "--arg-file", "-I", "--replace", "-i", "--process-slot-var"] }),
-        "systemd-run" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-p", "--property", "--unit", "-u", "--uid", "--gid", "--slice", "--slice-inherit", "--description", "--service-type", "-E", "--setenv", "--working-directory", "--node", "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-calendar", "--on-clock-timer", "--timer-property", "-C", "--copy", "-o", "--output", "-e", "--error", "-i", "--input", "--task", "--machine", "-M", "-S", "--shell", "-P", "--priority", "--nice", "--cpu-affinity", "--ioschedulingclass", "--expand-environment", "--working-dir"] }),
-        "doppler" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (doppler run)", value_opts: ["--api-host", "--api-port", "--configuration", "-c", "--project", "-p", "--config", "--environment", "--raw", "--silent", "-s", "--no-cache", "--no-read-env", "--timeout", "--debug", "-d", "--tls", "--tls-verify", "--dns-caching", "--user-agent", "--json", "--output", "-o", "--format", "-f", "--plain", "--copy", "--only-filenames", "--no-exit-on-missing", "--checksum", "--max-duration", "--unmask", "--escape", "--name", "--password", "--file", "--path", "--number-of-days", "--save-to-project"] }),
-        "infisical" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (infisical run)", value_opts: ["--token", "-t", "--domain", "-d", "--env", "-e", "--projectId", "--project-id", "--path", "-p", "--secret-overrides", "--unset", "--export", "--format", "-f", "--silent", "--plain", "--verbose", "--site", "--chart", "--gateway", "--auto", "--strict", "--case", "--single-line", "--include-keys", "--natural", "--read-from-file", "--log-level", "--user-agent", "--quiet"] }),
-        "op" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (op run)", value_opts: ["--account", "--cache", "--session", "--vault", "--format", "-f", "--raw", "--expires-in", "--formatted", "--fields", "-F", "--label", "-l", "--verify", "-q", "--quiet", "--version", "--encoding", "-E", "--iso-timestamp", "--include-archive", "--multipart", "--output", "-o"] }),
-        "python" | "python3" | "python2" | "pypy" | "pypy3" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-W", "-X", "--check-hash-based-pycs", "--warn"], inline: ["-c"] }),
-        "perl" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-I", "-M", "-m", "-C", "-D", "-E", "-0", "-i", "-l", "-a", "-F", "-s", "-S", "-u", "-U", "-T", "-t", "-d", "-w", "-W", "-X", "-c", "-n", "-p", "-v"], inline: ["-e"] }),
-        "ruby" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-I", "-r", "-C", "-F", "-K", "-E", "--require", "--include", "--encoding", "--debug", "-i", "-n", "-p", "-a", "-l", "-s", "-x", "-y", "-0", "-c", "-w", "-W", "-d", "-T", "-U", "-v"], inline: ["-e"] }),
-        "node" | "nodejs" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-r", "--require", "--max-old-space-size", "--stack-trace-limit", "--inspect", "--inspect-brk", "--conditions", "--openssl-config", "--use-largepages", "--snapshot-blob", "--build-snapshot", "--completion-bash", "--redirect-warnings", "--report-include", "--report-exclude", "--report-directory", "--report-filename", "--heapsnapshot-signal", "--diagnostic-dir", "--tls-keylog", "--experimental-loader", "--import", "--experimental-default-type", "--frozen-intrinsics", "--localstorage-file"], inline: ["-e", "-p", "--eval", "--print"] }),
-        "bun" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-e", "--inspect", "--inspect-wait", "--inspect-brk", "--hot", "--watch", "--smol", "--compile", "--bunfile", "--env-file", "-c", "--cwd", "--install", "--no-install", "--silent", "--print", "-p"], inline: ["-e", "--eval", "--print"] }),
-        "php" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-c", "-d", "-z", "-t", "--define", "--ini", "--rfc2616-headers", "-f", "--file"], inline: ["-r"] }),
-        "lua" | "luajit" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-E", "-l", "--require", "-i", "-v", "-w", "-e"], inline: ["-e"] }),
-        "Rscript" => .Some(WrapperSpec { kind: .Interp, value_opts: ["--default-packages", "--max-vsize", "--max-nsize", "--min-vsize", "--min-nsize", "--ppsize", "--args", "--vanilla", "--no-save", "--no-restore", "--no-environ", "--no-site-file", "--no-init-file", "--no-readline", "--save", "--restore", "--quiet", "--slave", "--interactive", "--verbose", "-e"], inline: ["-e"] }),
-        "tclsh" => .Some(WrapperSpec { kind: .Interp }),
-        "wish" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-file", "-encoding", "-name", "-display", "-geometry", "-colormap", "-visual", "-use"] }),
-        "expect" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-f", "-d", "-D", "-i", "-n", "-N", "-q", "-v", "-b", "-h", "-"], inline: ["-c"] }),
-        "powershell" | "pwsh" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-ExecutionPolicy", "-ex", "-ep", "-WorkingDirectory", "-wd", "-CustomPipeName", "-InputFormat", "-inp", "-if", "-OutputFormat", "-o", "-of", "-Version", "-v", "-ConfigurationName", "-SettingsFile", "-WindowStyle", "-w", "-Command", "-c", "-File", "-f", "-EncodedCommand", "-enc", "-e", "-EncodedArguments", "-encodedarguments", "-ea", "-SSHServerMode", "-sshs", "-SubscriptionId", "-sid", "-Authentication", "-AuthenticationMethod", "-am", "-DomainName", "-dn", "-CertificateThumbprint", "-cert", "-CertificatePassword", "-Port", "-Username", "-user", "-HostName"], inline: ["-Command", "-c"] }),
-        "npx" | "bunx" | "uvx" | "pnpx" => .Some(WrapperSpec {
-            kind: .Plain, floor: .Review, reason: "downloads and runs package code ($cmd)",
-            value_opts: ["-p", "--package", "-c", "--call", "-q", "--quiet", "--yes", "-y", "--no-install", "--shell-mode", "-s", "--node-options", "--python", "--from", "--with", "--index-url", "-i", "--extra-index-url", "--refresh", "--cache-dir", "--no-cache", "--isolated", "--no-project", "--directory", "--project", "-C", "--all-extras", "--no-all-extras", "--extra", "--no-extra", "--dev", "--no-dev", "--index-strategy", "--keyring-provider", "--allow-insecure-host", "--no-progress", "--verbose", "-v", "--offline", "--no-config", "--no-env-file", "--env-file", "--python-platform", "--python-version", "--break-system-packages"],
-        }),
-        "envconsul" => .Some(WrapperSpec { kind: .Plain, floor: .Review, reason: "injects secrets into the command's environment (envconsul)", value_opts: ["-prefix", "-secret", "-config", "-consul", "-token", "-vault", "-sane", "-once", "-retry", "-interval", "-upcase", "-kill", "-timeout"] }),
-        "chamber" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (chamber exec)", value_opts: ["--backend", "--region", "-b", "-s", "--service", "--num-retries", "-q", "--quiet", "-c", "--debug"] }),
-        "aws-vault" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects AWS credentials into the command's environment (aws-vault exec)", value_opts: ["--backend", "-b", "--debug", "-d", "--prompt", "-p", "--mfa-token", "-m", "--mfa-serial", "-M", "--session-ttl", "--assume-role-ttl", "--no-session", "--region", "-r", "--json", "-j", "--version", "-v", "--help", "-h", "--profiles-dir", "--cache-dir", "--cache-session", "--cache-server", "--cache", "--driver"] }),
-        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => .Some(WrapperSpec {
-            kind: .Subrun,
-            value_opts: ["-C", "--directory", "--project", "--python", "-p", "--quiet", "-v", "--verbose", "-n", "--no-interaction", "--cache-dir", "--index-url", "-i", "--extra-index-url", "--keyring-provider", "--lock", "--no-lock", "--env-file", "-e", "--profile", "-f", "--file", "--config", "--plugin", "--all-groups", "--group", "-G", "--dev", "-D", "--prod", "--only", "--with", "--without", "-q", "--active", "--no-editable", "--editable", "--frozen", "--no-cache", "--color", "--no-color", "--progress", "--no-progress", "-o", "--output", "--format", "--json", "--pretty", "--top", "--sort", "--reverse", "--long", "--l", "--short", "--why", "--tree", "--invert", "--depth", "--all", "--deprecated", "--pre", "--prerelease", "--outdated", "--latest", "--upgrade", "--dry-run", "--diff", "--strict", "--no-strict", "--show", "--full", "--local", "--global", "--system", "--site", "--types"],
-        }),
-        "conda" | "mamba" | "micromamba" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["-n", "--name", "-p", "--prefix", "-c", "--channel", "--env", "--root", "--file", "--platform"] }),
-        "mise" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["-C", "--cd", "-p", "--profile", "--file", "-f", "--tool", "-t", "--json", "--raw", "--global", "--local"] }),
-        "asdf" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["--plugin", "-p"] }),
+        "proot" => .Some(WrapperSpec { kind: .Proot }),
+        "parallel" => .Some(WrapperSpec { kind: .Parallel }),
+        "xargs" => .Some(WrapperSpec { kind: .Xargs }),
+        "doppler" | "infisical" | "op" | "chamber" | "aws-vault" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review }),
+        "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit" | "Rscript" | "tclsh" | "wish" | "expect" | "powershell" | "pwsh" => .Some(WrapperSpec { kind: .Interp }),
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" | "conda" | "mamba" | "micromamba" | "mise" | "asdf" => .Some(WrapperSpec { kind: .Subrun }),
         _ => .None,
     }
 }
 
+priv fn wrapper_reason(cmd: str) -> str {
+    match cmd {
+        "sudo" => "runs with elevated privileges (sudo)",
+        "sudoedit" => "edits files with elevated privileges (sudoedit)",
+        "doas" => "runs with elevated privileges (doas)",
+        "pkexec" => "runs with elevated privileges (pkexec)",
+        "run0" => "runs with elevated privileges (run0)",
+        "nsenter" => "enters another process's namespaces (nsenter)",
+        "unshare" => "runs in new namespaces (unshare)",
+        "chroot" => "runs with a different root filesystem (chroot)",
+        "systemd-nspawn" => "runs a command inside a container (systemd-nspawn)",
+        "su" => "switches user (su)",
+        "runuser" => "runs a command as another user (runuser)",
+        "sg" => "runs a command under another group (sg)",
+        "newgrp" => "switches group (newgrp)",
+        "machinectl" => "enters a container (machinectl shell)",
+        "sshpass" => "password supplied on the command line (sshpass)",
+        "ansible" => "runs a module on remote hosts (ansible)",
+        "doppler" => "injects secrets into the command's environment (doppler run)",
+        "infisical" => "injects secrets into the command's environment (infisical run)",
+        "op" => "injects secrets into the command's environment (op run)",
+        "npx" | "bunx" | "uvx" | "pnpx" => "downloads and runs package code ($cmd)",
+        "envconsul" => "injects secrets into the command's environment (envconsul)",
+        "chamber" => "injects secrets into the command's environment (chamber exec)",
+        "aws-vault" => "injects AWS credentials into the command's environment (aws-vault exec)",
+        _ => "",
+    }
+}
+
+priv fn is_wrapper_long_opt(cmd: str, opt: str) -> bool {
+    if is_shell(cmd) { return opt == "--rcfile" || opt == "--init-file" }
+    match cmd {
+        "sudo" => match opt { "--user" | "--group" | "--host" | "--close-from" | "--chdir" | "--chroot" | "--command-timeout" | "--prompt" | "--role" | "--type" | "--other-user" => true, _ => false },
+        "doas" => opt == "--user" || opt == "--config",
+        "pkexec" => opt == "--user" || opt == "--disable-internal-agent",
+        "run0" => match opt { "--user" | "--group" | "--unit" | "--property" | "--shell" | "--quiet" | "--no-ask-password" | "--nice" | "--cpu-affinity" => true, _ => false },
+        "nsenter" => match opt { "--target" | "--setuid" | "--setgid" | "--wd" | "--root" | "--wdns" | "--preservenamespaces" => true, _ => false },
+        "unshare" => match opt { "--map-user" | "--map-group" | "--map-auto-user" | "--setgroups" | "--root" | "--wd" | "--propagation" => true, _ => false },
+        "chroot" => opt == "--userspec" || opt == "--user" || opt == "--groups" || opt == "--skip-chdir",
+        "systemd-nspawn" => match opt { "--directory" | "--image" | "--machine" | "--uuid" | "--bind" | "--tmpfs" | "--overlay" | "--ro-bind" | "--network-interface" | "--network-macvlan" | "--network-bridge" | "--network-veth" | "--port" | "--private-users-ownership" | "--user" | "--hostname" | "--unit" | "--property" | "--slice" | "--setenv" | "--bind-user" | "--kill-signal" | "--settings-override" | "--load-credential" | "--set-credential" | "--chdir" | "--cap" | "--drop-capability" | "--system-call-filter" | "--resolv-conf" | "--timezone" | "--rlimit" | "--oom-score-adjust" | "--inaccessible" | "--pivot-root" => true, _ => false },
+        "su" => match opt { "--shell" | "--group" | "--supp-group" | "--whitelist-environment" | "--command" => true, _ => false },
+        "runuser" => match opt { "--user" | "--group" | "--supp-group" | "--command" | "--shell" | "--whitelist-environment" => true, _ => false },
+        "sg" => opt == "--command",
+        "newgrp" => opt == "--login",
+        "machinectl" => match opt { "--machine" | "--property" | "--host" | "--kill-who" | "--signal" | "--uid" | "--setenv" | "--working-directory" => true, _ => false },
+        "sshpass" => opt == "--password" || opt == "--prompt" || opt == "--env-number" || opt == "--file",
+        "ssh" => match opt { "--identity-file" | "--config" | "--port" | "--login" | "--jump" | "--option" | "--bind-address" | "--cipher" | "--escape" | "--mac" | "--user" | "--host-key-algorithms" | "--proxy" | "--ssh-option" | "--certificate-file" | "--ca" | "--remote-command" => true, _ => false },
+        "ansible" => match opt { "--inventory-file" | "--module-name" | "--args" | "--user" | "--become-user" | "--become-method" | "--extra-vars" | "--forks" | "--limit" | "--tags" | "--skip-tags" | "--private-key" | "--connection" | "--timeout" | "--vault-id" | "--vault-password-file" | "--ssh-common-args" | "--ssh-extra-args" | "--tree" => true, _ => false },
+        "env" => opt == "--unset" || opt == "--chdir" || opt == "--split-string",
+        "time" => opt == "--output" || opt == "--format",
+        "nice" => opt == "--adjustment",
+        "ionice" => match opt { "--class" | "--classdata" | "--pid" | "--pgid" | "--uid" => true, _ => false },
+        "taskset" => opt == "--cpu-list" || opt == "--pid" || opt == "--all-tasks",
+        "chrt" => match opt { "--sched-runtime" | "--sched-period" | "--sched-deadline" | "--pid" => true, _ => false },
+        "flock" => opt == "--wait" || opt == "--conflict-exit-code" || opt == "--command",
+        "script" => opt == "--log-limit" || opt == "--command" || opt == "--log-in" || opt == "--log-out",
+        "stdbuf" => opt == "--input" || opt == "--output" || opt == "--error",
+        "timeout" => opt == "--signal" || opt == "--kill-after",
+        "watch" => opt == "--interval",
+        "strace" => match opt { "--output" | "--expr" | "--attach" | "--string-limit" | "--user" | "--detach-on" | "--env" | "--output-separately" | "--output-pids" => true, _ => false },
+        "ltrace" => match opt { "--expr" | "--output" | "--pid" | "--limit" | "--indent" => true, _ => false },
+        "valgrind" => match opt { "--suppressions" | "--log-file" | "--xml-file" | "--log-socket" | "--child-command-line" => true, _ => false },
+        "unbuffer" => opt == "--prefix",
+        "exec" => opt == "--name",
+        "arch" => opt == "--version" || opt == "--help",
+        "proot" => match opt { "--rootfs" | "--rootfs-id" | "--bind" | "--bind-id" | "--cwd" | "--change-id" | "--user-id" | "--group-id" | "--qemu" | "--kernel-release" => true, _ => false },
+        "bwrap" => match opt { "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind" | "--ro-bind-try" | "--proc" | "--dev" | "--tmpfs" | "--mqueue" | "--dir" | "--file" | "--bind-data" | "--ro-bind-data" | "--symlink" | "--chdir" | "--setenv" | "--unsetenv" | "--chmod" | "--size" | "--args" | "--log-level" | "--log-file" | "--block-fd" | "--info-fd" | "--json-status-fd" | "--userns-block-fd" | "--seccomp-fd" | "--add-seccomp-fd" | "--cap-bound" | "--hostname" | "--uid" | "--gid" => true, _ => false },
+        "firejail" => match opt { "--profile" | "--ignore" | "--bandwidth" | "--nice" | "--cpu" | "--env" | "--ip" | "--net" | "--netmask" | "--defaultgw" | "--dns" | "--hostname" | "--hosts-file" | "--name" | "--x11" | "--dbus" | "--protocol" | "--shell" | "--join" | "--join-or-start" | "--timeout" | "--rlimit" | "--output" | "--tmpfs" | "--bind" | "--mnt" | "--overlay" | "--whitelist" | "--blacklist" | "--read-only" | "--read-write" | "--noexec" | "--private-etc" | "--private-bin" | "--private-lib" | "--private-opt" | "--private-srv" | "--private-var" | "--private-run" | "--private-dev" | "--private-tmp" | "--fsfilter" | "--caps" | "--seccomp" | "--trace" | "--appimage" | "--include" | "--postexec" | "--or" | "--and" | "--not" | "--wait" | "--shutdown" | "--tree" | "--list" | "--top" | "--netstats" | "--audit" | "--debug" => true, _ => false },
+        "parallel" => match opt { "--jobs" | "--max-lines" | "--delimiter" | "--block-size" | "--max-args" | "--results" | "--arg-file" | "--workdir" | "--tmpdir" | "--timeout" | "--retries" | "--delay" | "--joblog" | "--memfree" | "--memsuspend" | "--nice" | "--tagstring" | "--sshlogin" | "--sshloginfile" | "--return" | "--basefile" | "--env" | "--colsep" | "--arg-sep" | "--recend" | "--recstart" | "--shard" | "--group" | "--halt-on-error" | "--halt" | "--header" | "--profile" => true, _ => false },
+        "xargs" => match opt { "--max-args" | "--delimiter" | "--max-chars" | "--max-lines" | "--max-procs" | "--arg-file" | "--replace" | "--process-slot-var" => true, _ => false },
+        "systemd-run" => match opt { "--property" | "--unit" | "--uid" | "--gid" | "--slice" | "--slice-inherit" | "--description" | "--service-type" | "--setenv" | "--working-directory" | "--node" | "--on-active" | "--on-boot" | "--on-startup" | "--on-unit-active" | "--on-calendar" | "--on-clock-timer" | "--timer-property" | "--copy" | "--output" | "--error" | "--input" | "--task" | "--machine" | "--shell" | "--priority" | "--nice" | "--cpu-affinity" | "--ioschedulingclass" | "--expand-environment" | "--working-dir" => true, _ => false },
+        "doppler" => match opt { "--api-host" | "--api-port" | "--configuration" | "--project" | "--config" | "--environment" | "--raw" | "--silent" | "--no-cache" | "--no-read-env" | "--timeout" | "--debug" | "--tls" | "--tls-verify" | "--dns-caching" | "--user-agent" | "--json" | "--output" | "--format" | "--plain" | "--copy" | "--only-filenames" | "--no-exit-on-missing" | "--checksum" | "--max-duration" | "--unmask" | "--escape" | "--name" | "--password" | "--file" | "--path" | "--number-of-days" | "--save-to-project" => true, _ => false },
+        "infisical" => match opt { "--token" | "--domain" | "--env" | "--projectId" | "--project-id" | "--path" | "--secret-overrides" | "--unset" | "--export" | "--format" | "--silent" | "--plain" | "--verbose" | "--site" | "--chart" | "--gateway" | "--auto" | "--strict" | "--case" | "--single-line" | "--include-keys" | "--natural" | "--read-from-file" | "--log-level" | "--user-agent" | "--quiet" => true, _ => false },
+        "op" => match opt { "--account" | "--cache" | "--session" | "--vault" | "--format" | "--raw" | "--expires-in" | "--formatted" | "--fields" | "--label" | "--verify" | "--quiet" | "--version" | "--encoding" | "--iso-timestamp" | "--include-archive" | "--multipart" | "--output" => true, _ => false },
+        "npx" | "bunx" | "uvx" | "pnpx" => match opt { "--package" | "--call" | "--quiet" | "--yes" | "--no-install" | "--shell-mode" | "--node-options" | "--python" | "--from" | "--with" | "--index-url" | "--extra-index-url" | "--refresh" | "--cache-dir" | "--no-cache" | "--isolated" | "--no-project" | "--directory" | "--project" | "--all-extras" | "--no-all-extras" | "--extra" | "--no-extra" | "--dev" | "--no-dev" | "--index-strategy" | "--keyring-provider" | "--allow-insecure-host" | "--no-progress" | "--verbose" | "--offline" | "--no-config" | "--no-env-file" | "--env-file" | "--python-platform" | "--python-version" | "--break-system-packages" => true, _ => false },
+        "chamber" => match opt { "--backend" | "--region" | "--service" | "--num-retries" | "--quiet" | "--debug" => true, _ => false },
+        "aws-vault" => match opt { "--backend" | "--debug" | "--prompt" | "--mfa-token" | "--mfa-serial" | "--session-ttl" | "--assume-role-ttl" | "--no-session" | "--region" | "--json" | "--version" | "--help" | "--profiles-dir" | "--cache-dir" | "--cache-session" | "--cache-server" | "--cache" | "--driver" => true, _ => false },
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => match opt { "--directory" | "--project" | "--python" | "--quiet" | "--verbose" | "--no-interaction" | "--cache-dir" | "--index-url" | "--extra-index-url" | "--keyring-provider" | "--lock" | "--no-lock" | "--env-file" | "--profile" | "--file" | "--config" | "--plugin" | "--all-groups" | "--group" | "--dev" | "--prod" | "--only" | "--with" | "--without" | "--active" | "--no-editable" | "--editable" | "--frozen" | "--no-cache" | "--color" | "--no-color" | "--progress" | "--no-progress" | "--output" | "--format" | "--json" | "--pretty" | "--top" | "--sort" | "--reverse" | "--long" | "--l" | "--short" | "--why" | "--tree" | "--invert" | "--depth" | "--all" | "--deprecated" | "--pre" | "--prerelease" | "--outdated" | "--latest" | "--upgrade" | "--dry-run" | "--diff" | "--strict" | "--no-strict" | "--show" | "--full" | "--local" | "--global" | "--system" | "--site" | "--types" => true, _ => false },
+        "conda" | "mamba" | "micromamba" => match opt { "--name" | "--prefix" | "--channel" | "--env" | "--root" | "--file" | "--platform" => true, _ => false },
+        "mise" => match opt { "--cd" | "--profile" | "--file" | "--tool" | "--json" | "--raw" | "--global" | "--local" => true, _ => false },
+        "asdf" => opt == "--plugin",
+        _ => false,
+    }
+}
+
+priv fn is_wrapper_short_opt(cmd: str, ch: u8) -> bool {
+    if is_shell(cmd) { return ch == 'o' || ch == 'O' }
+    match cmd {
+        "sudo" => match ch { 'u' | 'g' | 'h' | 'C' | 'D' | 'R' | 'T' | 'p' | 'r' | 't' | 'U' => true, _ => false },
+        "doas" => ch == 'u' || ch == 'C' || ch == 'L',
+        "pkexec" => ch == 'u',
+        "nsenter" => ch == 't' || ch == 'S' || ch == 'G' || ch == 'w' || ch == 'r' || ch == 'W',
+        "unshare" => ch == 'R' || ch == 'w',
+        "chroot" => ch == 'u' || ch == 'g',
+        "systemd-nspawn" => match ch { 'D' | 'i' | 'M' | 'B' | 'p' | 'u' | 'U' | 'E' => true, _ => false },
+        "su" => ch == 's' || ch == 'g' || ch == 'G' || ch == 'w' || ch == 'c',
+        "runuser" => ch == 'u' || ch == 'g' || ch == 'G' || ch == 'c' || ch == 's' || ch == 'w',
+        "sg" => ch == 'c',
+        "newgrp" => ch == 'l',
+        "machinectl" => ch == 'M' || ch == 'p' || ch == 'H' || ch == 's' || ch == 'U' || ch == 'E',
+        "sshpass" => ch == 'p' || ch == 'P' || ch == 'e' || ch == 'f' || ch == 'v',
+        "ssh" => match ch { 'i' | 'F' | 'p' | 'l' | 'J' | 'o' | 'D' | 'L' | 'R' | 'b' | 'c' | 'e' | 'm' | 'S' | 'W' | 'w' | 'B' | 'I' | 'E' | 'Q' | 'O' => true, _ => false },
+        "ansible" => match ch { 'i' | 'm' | 'a' | 'u' | 'e' | 'f' | 'l' | 't' | 'c' | 'T' => true, _ => false },
+        "env" => ch == 'u' || ch == 'C' || ch == 'S',
+        "time" => ch == 'o' || ch == 'f',
+        "nice" => ch == 'n',
+        "ionice" => ch == 'c' || ch == 'n' || ch == 'p' || ch == 'P' || ch == 'u',
+        "taskset" => ch == 'c' || ch == 'p' || ch == 'a',
+        "chrt" => ch == 'T' || ch == 'P' || ch == 'D' || ch == 'p',
+        "flock" => ch == 'w' || ch == 'E' || ch == 'c',
+        "script" => ch == 'O' || ch == 'c',
+        "stdbuf" => ch == 'i' || ch == 'o' || ch == 'e',
+        "timeout" => ch == 's' || ch == 'k',
+        "watch" => ch == 'n',
+        "strace" => match ch { 'o' | 'e' | 'p' | 's' | 'u' | 'b' | 'E' | 'A' | 'O' => true, _ => false },
+        "ltrace" => ch == 'e' || ch == 'o' || ch == 'p' || ch == 's' || ch == 'n',
+        "unbuffer" => ch == 'P',
+        "exec" => ch == 'a',
+        "arch" => ch == 'v' || ch == 'h',
+        "proot" => match ch { 'r' | 'R' | 'b' | 'B' | 'w' | 'i' | 'u' | 'g' | 'q' | 'k' => true, _ => false },
+        "bwrap" => ch == 'b',
+        "parallel" => match ch { 'j' | 'n' | 'd' | 'E' | 's' | 'L' | 'a' | 'S' | 'P' => true, _ => false },
+        "xargs" => match ch { 'n' | 'd' | 'E' | 's' | 'L' | 'P' | 'a' | 'I' | 'i' => true, _ => false },
+        "systemd-run" => match ch { 'p' | 'u' | 'E' | 'C' | 'o' | 'e' | 'i' | 'M' | 'S' | 'P' => true, _ => false },
+        "doppler" => ch == 'c' || ch == 'p' || ch == 's' || ch == 'd' || ch == 'o' || ch == 'f',
+        "infisical" => ch == 't' || ch == 'd' || ch == 'e' || ch == 'p' || ch == 'f',
+        "op" => ch == 'f' || ch == 'F' || ch == 'l' || ch == 'q' || ch == 'E' || ch == 'o',
+        "python" | "python3" | "python2" | "pypy" | "pypy3" => ch == 'W' || ch == 'X',
+        "perl" => match ch { 'I' | 'M' | 'm' | 'C' | 'D' | 'E' | '0' | 'i' | 'l' | 'a' | 'F' | 's' | 'S' | 'u' | 'U' | 'T' | 't' | 'd' | 'w' | 'W' | 'X' | 'c' | 'n' | 'p' | 'v' => true, _ => false },
+        "ruby" => match ch { 'I' | 'r' | 'C' | 'F' | 'K' | 'E' | 'i' | 'n' | 'p' | 'a' | 'l' | 's' | 'x' | 'y' | '0' | 'c' | 'w' | 'W' | 'd' | 'T' | 'U' | 'v' => true, _ => false },
+        "node" | "nodejs" => ch == 'r',
+        "bun" => ch == 'e' || ch == 'c' || ch == 'p',
+        "php" => ch == 'c' || ch == 'd' || ch == 'z' || ch == 't' || ch == 'f',
+        "lua" | "luajit" => ch == 'E' || ch == 'l' || ch == 'i' || ch == 'v' || ch == 'w' || ch == 'e',
+        "Rscript" => ch == 'e',
+        "expect" => ch == 'f' || ch == 'd' || ch == 'D' || ch == 'i' || ch == 'n' || ch == 'N' || ch == 'q' || ch == 'v' || ch == 'b' || ch == 'h',
+        "powershell" | "pwsh" => ch == 'o' || ch == 'v' || ch == 'w' || ch == 'c' || ch == 'f' || ch == 'e',
+        "npx" | "bunx" | "uvx" | "pnpx" => ch == 'p' || ch == 'c' || ch == 'q' || ch == 'y' || ch == 's' || ch == 'i' || ch == 'C' || ch == 'v',
+        "chamber" => ch == 'b' || ch == 's' || ch == 'q' || ch == 'c',
+        "aws-vault" => match ch { 'b' | 'd' | 'p' | 'm' | 'M' | 'r' | 'j' | 'v' | 'h' => true, _ => false },
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => match ch { 'C' | 'p' | 'v' | 'n' | 'i' | 'e' | 'f' | 'G' | 'D' | 'q' | 'o' => true, _ => false },
+        "conda" | "mamba" | "micromamba" => ch == 'n' || ch == 'p' || ch == 'c',
+        "mise" => ch == 'C' || ch == 'p' || ch == 'f' || ch == 't',
+        "asdf" => ch == 'p',
+        _ => false,
+    }
+}
+
+priv fn is_wrapper_inline_flag(cmd: str, flag: str) -> bool {
+    if is_shell(cmd) { return flag == "-c" }
+    match cmd {
+        "python" | "python3" | "python2" | "pypy" | "pypy3" | "expect" => flag == "-c",
+        "perl" | "ruby" | "lua" | "luajit" | "Rscript" => flag == "-e",
+        "node" | "nodejs" => flag == "-e" || flag == "-p" || flag == "--eval" || flag == "--print",
+        "bun" => flag == "-e" || flag == "--eval" || flag == "--print",
+        "php" => flag == "-r",
+        "powershell" | "pwsh" => flag == "-Command" || flag == "-c",
+        _ => false,
+    }
+}
+
+priv fn is_wrapper_inline_short(cmd: str, ch: u8) -> bool {
+    if is_shell(cmd) { return ch == 'c' }
+    match cmd {
+        "python" | "python3" | "python2" | "pypy" | "pypy3" | "expect" | "powershell" | "pwsh" => ch == 'c',
+        "perl" | "ruby" | "lua" | "luajit" | "Rscript" | "bun" => ch == 'e',
+        "node" | "nodejs" => ch == 'e' || ch == 'p',
+        "php" => ch == 'r',
+        _ => false,
+    }
+}
+
 priv fn has_xargs_placeholder(tokens: Vec<str>) -> bool {
-    // \{\}|\{[a-zA-Z_]+\}|\{\d+\}
     for t in tokens {
         let b: [u8] = t
         let n: u64 = b.len()
@@ -191,10 +298,6 @@ priv fn is_arch_name(s: str) -> bool {
 }
 
 priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> Vec<str> {
-    let inline_flags = w.inline.view_of()
-    let inline_chars = value_opt_short_bits(inline_flags)
-    let value_short = value_opt_short_bits(w.value_opts.view_of())
-
     let script: Option<str> = .None
     let inline_code: Option<str> = .None
     let module: Option<str> = .None
@@ -215,14 +318,14 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             if i + 1 < n { script = .Some(args[i + 1].clone()) }
             break
         }
-        if slice_contains_str(inline_flags, a) {
+        if is_wrapper_inline_flag(cmd, a) {
             inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
             break
         }
         let ab: [u8] = a
         if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
             let (name, has_eq, val) = partition_eq(a)
-            if slice_contains_str(inline_flags, name) {
+            if is_wrapper_inline_flag(cmd, name) {
                 inline_code = .Some(if has_eq { val } else if i + 1 < n { args[i + 1].clone() } else { "" })
                 break
             }
@@ -253,7 +356,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
         if ab.len() > 1 && ab[0] == '-' {
             let hit: Option<u64> = .None
             for k in 1..ab.len() {
-                if flag_bits_has(inline_chars, ab[k]) {
+                if is_wrapper_inline_short(cmd, ab[k]) {
                     hit = .Some(k)
                     break
                 }
@@ -276,7 +379,6 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
                 }
             }
             if is_pwsh {
-                // strip leading/trailing '-'
                 let ds: u64 = 0
                 let de: u64 = ab.len()
                 while ds < de && ab[ds] == '-' { ds += 1 }
@@ -301,7 +403,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             }
             let vhit: Option<u64> = .None
             for k in 1..ab.len() {
-                if flag_bits_has(value_short, ab[k]) {
+                if is_wrapper_short_opt(cmd, ab[k]) {
                     vhit = .Some(k)
                     break
                 }
@@ -324,7 +426,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
     if inline_code is .Some(code) {
         if w.kind == .Shell {
             let r = analyze(code, depth + 1, mut ctx)
-            absorb_into(mut seg, mut extras, move r, "$cmd -c: ")
+            absorb_into(mut seg, mut extras, move r, "$cmd -c: ", ctx.detailed)
             return []
         }
         if cmd == "perl" {
@@ -391,16 +493,19 @@ priv fn slice_vec_from(xs: Vec<str>, start: u64) -> Vec<str> {
     out
 }
 
+priv fn split_wrapper_opts(cmd: str, args: [str]) -> (Vec<str>, Vec<str>) {
+    split_opts_pred(args, { opt => is_wrapper_long_opt(cmd, opt) }, { ch => is_wrapper_short_opt(cmd, ch) })
+}
+
 priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> Option<Vec<str>> {
-    let vo = w.value_opts.view_of()
     match w.kind {
         .Sudo => {
             seg.info.sudo = true
-            let (rest, seen) = split_opts(args, vo)
+            let (rest, seen) = split_wrapper_opts(cmd, args)
+            let reason = wrapper_reason(cmd)
             for s in seen {
                 if s == "-i" || s == "-s" || s == "--login" || s == "--shell" {
-                    let msg = "${w.reason} (opens an interactive shell)"
-                    seg_add_one(mut seg, w.floor, msg)
+                    seg_add_one(mut seg, w.floor, "$reason (opens an interactive shell)")
                     return .Some([])
                 }
             }
@@ -413,7 +518,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
                 return .Some([])
             }
             let after = slice_vec_from(rest, w.skip_pos)
-            let msg = if after.len() > 0 { w.reason.clone() } else { "${w.reason} (interactive shell)" }
+            let msg = if after.len() > 0 { reason } else { "$reason (interactive shell)" }
             seg_add_one(mut seg, w.floor, msg)
             .Some(move after)
         },
@@ -427,30 +532,30 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
                     }
                 }
             }
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
+            let reason = wrapper_reason(cmd)
             if payload is .Some(p) {
-                seg_add_one(mut seg, w.floor, w.reason)
+                seg_add_one(mut seg, w.floor, reason)
                 let r = analyze(p, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "$cmd -c: ")
+                absorb_into(mut seg, mut extras, move r, "$cmd -c: ", ctx.detailed)
                 return .Some([])
             }
             if w.kind == .Runuser && rest.len() > 0 {
-                seg_add_one(mut seg, w.floor, w.reason)
+                seg_add_one(mut seg, w.floor, reason)
                 return .Some(move rest)
             }
-            let msg = "${w.reason} (interactive shell)"
-            seg_add_one(mut seg, w.floor, msg)
+            seg_add_one(mut seg, w.floor, "$reason (interactive shell)")
             .Some([])
         },
         .Ssh => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() >= 2 {
                 seg.info.network = true
                 seg.info.upload = true
                 seg_add_one(mut seg, .Review, "runs a command on a remote host")
                 let remote_cmd = join_spaces_from(rest, 1)
                 let r = analyze(remote_cmd, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "ssh: ")
+                absorb_into(mut seg, mut extras, move r, "ssh: ", ctx.detailed)
             }
             .Some([])
         },
@@ -466,11 +571,11 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             }
             let joined = join_slice(args, " ")
             let r = analyze(joined, depth + 1, mut ctx)
-            absorb_into(mut seg, mut extras, move r, "eval: ")
+            absorb_into(mut seg, mut extras, move r, "eval: ", ctx.detailed)
             .Some([])
         },
         .Xargs | .Parallel => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             let trimmed: Vec<str> = if w.kind == .Parallel {
                 let cut: u64 = rest.len()
                 for i in 0..rest.len() {
@@ -494,7 +599,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some(move trimmed)
         },
         .Env => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             let stripped = strip_prefix_words(rest, mut seg)
             if stripped.len() == 0 {
                 seg.info.secret = true
@@ -503,17 +608,17 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some(move stripped)
         },
         .Timeout => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 && is_dur_token(rest[0]) {
                 return .Some(slice_vec_from(rest, 1))
             }
             .Some(move rest)
         },
         .Watch => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() == 1 && has_whitespace(rest[0]) {
                 let r = analyze(rest[0], depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "watch: ")
+                absorb_into(mut seg, mut extras, move r, "watch: ", ctx.detailed)
                 return .Some([])
             }
             .Some(move rest)
@@ -522,25 +627,25 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             let payload = opt_value(args, ["-c", "--command"])
             if payload is .Some(p) {
                 let r = analyze(p, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "$cmd: ")
+                absorb_into(mut seg, mut extras, move r, "$cmd: ", ctx.detailed)
                 return .Some([])
             }
             if w.kind == .Flock {
-                let (rest, _) = split_opts(args, vo)
+                let (rest, _) = split_wrapper_opts(cmd, args)
                 if rest.len() >= 2 { return .Some(slice_vec_from(rest, 1)) }
                 return .Some([])
             }
             .Some([])
         },
         .Chrt => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 && is_all_digits(rest[0]) {
                 return .Some(slice_vec_from(rest, 1))
             }
             .Some(move rest)
         },
         .PidOrPlain => {
-            let (rest, seen) = split_opts(args, vo)
+            let (rest, seen) = split_wrapper_opts(cmd, args)
             for s in seen {
                 if s == "-p" || s == "--pid" || s == "-P" || s == "--pgid" || s == "-u" || s == "--uid" || s == "--attach" {
                     return .Some([])
@@ -559,7 +664,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some([])
         },
         .Proot => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 {
                 let rb: [u8] = rest[0]
                 if str_contains_byte(rest[0], '/') || (rb.len() > 0 && rb[0] == '~') {
@@ -569,7 +674,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some(move rest)
         },
         .Machinectl => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 && (rest[0] == "shell" || rest[0] == "login") {
                 seg_add_one(mut seg, .Review, "enters a container")
                 let r2 = slice_vec_from(rest, 1)
@@ -587,7 +692,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             if (mod_name == "shell" || mod_name == "command" || mod_name == "raw" || mod_name == "script") && a_val is .Some(av) {
                 seg_add_one(mut seg, .Review, "runs a module on remote hosts (ansible $mod_name)")
                 let r = analyze(av, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "ansible: ")
+                absorb_into(mut seg, mut extras, move r, "ansible: ", ctx.detailed)
             } else {
                 seg_add_one(mut seg, .Review, "runs a module on remote hosts (ansible)")
             }
@@ -597,14 +702,14 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some(apply_interpreter(cmd, args, w, mut seg, depth, mut ctx, mut extras))
         },
         .Archskip => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 && is_arch_name(rest[0]) {
                 return .Some(slice_vec_from(rest, 1))
             }
             .Some(move rest)
         },
         .Subrun => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 {
                 let sub = to_lower_ascii(rest[0])
                 if sub == "run" || sub == "exec" {
@@ -618,11 +723,11 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .None
         },
         .Secretwrap => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() > 0 {
                 let sub = to_lower_ascii(rest[0])
                 if sub == "run" || sub == "exec" || sub == "inject" {
-                    seg_add_one(mut seg, w.floor, w.reason)
+                    seg_add_one(mut seg, w.floor, wrapper_reason(cmd))
                     let inner = slice_vec_from(rest, 1)
                     if inner.len() > 0 && inner[0] == "--" {
                         return .Some(slice_vec_from(inner, 1))
@@ -633,9 +738,9 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .None
         },
         .Plain => {
-            let (rest, _) = split_opts(args, vo)
+            let (rest, _) = split_wrapper_opts(cmd, args)
             if w.floor != .NotFlagged {
-                seg_add_one(mut seg, w.floor, w.reason)
+                seg_add_one(mut seg, w.floor, wrapper_reason(cmd))
             }
             .Some(slice_vec_from(rest, w.skip_pos))
         },

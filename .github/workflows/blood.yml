@@ -3,6 +3,7 @@ name: Blood Build & Test
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -16,8 +17,8 @@ jobs:
   python-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Run Python test suites
@@ -42,7 +43,7 @@ jobs:
             blood_cpu: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Ensure Clang 16+ is installed (Linux)
         if: runner.os == 'Linux'
@@ -60,13 +61,15 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Check & test Blood implementation
+      - name: Check, lint, test, and fuzz Blood implementation
         working-directory: blood_impl
         env:
           BLOOD_CPU: ${{ matrix.blood_cpu }}
         run: |
           blood check
+          blood lint
           blood test
+          blood test -k "fuzz" --fuzz 3s
 
       - name: Build optimized native binary
         working-directory: blood_impl
@@ -76,7 +79,7 @@ jobs:
           blood build --opt 3 -o shell-classifier
           ls -lh shell-classifier
 
-      - name: Verify 100% parity against Python test suite
+      - name: Verify 100% parity (verdicts, JSON, streaming stdin, claude-guard, tuios-hook)
         run: |
           python3 blood_impl/verify_parity.py blood_impl/shell-classifier
 
@@ -85,8 +88,34 @@ jobs:
           blood_impl/shell-classifier --bench --iterations 10
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: shell-classifier-${{ matrix.target }}
           path: blood_impl/shell-classifier
           if-no-files-found: error
+
+  release:
+    needs: [python-tests, blood-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+      - name: Package release binaries and checksums
+        run: |
+          mkdir -p release
+          for dir in dist/shell-classifier-*; do
+            name=$(basename "$dir")
+            cp "$dir/shell-classifier" "release/$name"
+            chmod +x "release/$name"
+          done
+          (cd release && sha256sum shell-classifier-* > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release/* --generate-notes
