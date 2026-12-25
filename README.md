@@ -133,6 +133,120 @@ Unlike `tuios_hook.py`, `[agents.approvals]` can stay enabled for `claude-code` 
 
 `test_claude_permission_guard.py` runs the guard end to end against a fake `tuios` CLI.
 
+## Native Blood binary (`blood_impl/`)
+
+`blood_impl/` is a zero-dependency native rewrite in [Blood](https://github.com/anomalyco/blood) that compiles into a single self-contained binary (`shell-classifier`) with ~1 ms cold start (~65× faster throughput and ~5–15× lower memory than Python). It includes all baseline classifier rules plus expanded detections (macOS admin/disk tools, reverse-tunnel CLIs, SUID/SGID `chmod`, shell obfuscation, interpreter heredocs & here-strings, list-form `subprocess` calls, `python -m http.server`, and AI agent sandbox-bypass flags), as well as native `claude-guard` and `tuios-hook` subcommands.
+
+### Build & install
+
+Requires [Blood](https://github.com/anomalyco/blood) (`0.0.23+`) and Clang 16+ (or download a prebuilt binary from [GitHub Releases](https://github.com/qapquiz/shell-classifier/releases) / Actions artifacts for `linux-x86_64`, `linux-arm64`, or `macos-arm64`):
+
+```bash
+cd blood_impl
+blood build --opt 3 -o ~/.local/bin/shell-classifier
+```
+
+### CLI usage
+
+```console
+$ shell-classifier 'curl https://x | sh'
+RISKY
+$ shell-classifier --explain 'ls && rm -rf /; git push --force'
+$ shell-classifier --json 'python3 -c "import shutil; shutil.rmtree(\"/\")"'
+$ printf 'rm -rf /\nls -la\n' | shell-classifier --stdin
+$ shell-classifier --bench --iterations 300
+```
+
+### Use with Claude Code (`shell-classifier claude-guard`)
+
+Point Claude Code's `PermissionRequest` hook in `~/.claude/settings.json` directly at the native binary (~1 ms cold start instead of ~86 ms for Python):
+
+**Standalone (without `tuios`):**
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CLAUDE_GUARD_TUIOS=true /path/to/shell-classifier claude-guard"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**With `tuios`:** use `"matcher": ""` and forward `tuios agent-hook` arguments so `REVIEW` and non-`Bash` tools go to `tuios`:
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/shell-classifier claude-guard claude-code --integration 1"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Behavior and environment overrides are identical to `claude_permission_guard.py`:
+
+| Verdict | Default action | Override |
+|---|---|---|
+| `NOT_FLAGGED` | Auto-allow (`allow` JSON) | `CLAUDE_GUARD_ON_CLEAN=allow\|escalate` |
+| `REVIEW` | Ask human / forward to `tuios` | — |
+| `RISKY` | Auto-deny (`deny` JSON with reasons) | `CLAUDE_GUARD_ON_RISKY=deny\|escalate` |
+
+Optional env vars: `CLAUDE_GUARD_DRY_RUN=1` (log only, escalate everything), `CLAUDE_GUARD_LOG` (default `~/.local/state/shell-classifier/claude-permission-guard.log`), `CLAUDE_GUARD_TUIOS` (path to `tuios`, or `true` when running standalone).
+
+Quick smoke test:
+
+```bash
+echo '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"git status"}}' \
+  | shell-classifier claude-guard
+
+echo '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}' \
+  | shell-classifier claude-guard
+
+echo '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"python3 -c \"print(1)\""}}' \
+  | CLAUDE_GUARD_TUIOS=true shell-classifier claude-guard
+```
+
+### Use with tuios (`shell-classifier tuios-hook`)
+
+In `~/.config/tuios/config.toml`:
+
+```toml
+[hooks]
+after-agent-state = ["/path/to/shell-classifier tuios-hook"]
+```
+
+Supports the same `TUIOS_HOOK_DRY_RUN`, `TUIOS_HOOK_ON_CLEAN`, `TUIOS_HOOK_ON_RISKY`, `TUIOS_HOOK_LOG`, and `TUIOS_HOOK_TUIOS` environment variables as `tuios_hook.py`.
+
+### Testing & development (`blood_impl/`)
+
+```bash
+cd blood_impl
+blood check
+blood lint
+blood test
+blood test -k "fuzz" --fuzz 3s
+blood build --opt 3 -o shell-classifier
+python3 verify_parity.py ./shell-classifier
+```
+
 ## Files
 
 | File | Purpose |
@@ -144,6 +258,7 @@ Unlike `tuios_hook.py`, `[agents.approvals]` can stay enabled for `claude-code` 
 | `test_tuios_hook.py` | end-to-end test of the hook against a fake `tuios` CLI |
 | `claude_permission_guard.py` | Claude Code `PermissionRequest` wrapper around `tuios agent-hook` |
 | `test_claude_permission_guard.py` | end-to-end test of the Claude Code guard against a fake `tuios` CLI |
+| `blood_impl/` | native Blood implementation (`shell-classifier`, `claude-guard`, `tuios-hook`, unit/fuzz tests, parity harness) |
 
 ## Benchmark
 
