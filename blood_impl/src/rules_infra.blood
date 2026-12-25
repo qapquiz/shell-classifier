@@ -58,7 +58,7 @@ priv fn rule_git(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
         } else {
             false
         }
-        if has_opt_list(sargs, ["f", "d", "D"]) || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--delete") || slice_contains_str(sargs, "--mirror") || refspec_force {
+        if has_opt_list(sargs, ["f", "d", "D"]) || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--force-with-lease") || slice_contains_str(sargs, "--force-if-includes") || slice_contains_str(sargs, "--delete") || slice_contains_str(sargs, "--mirror") || refspec_force {
             acc_add(mut acc, .Review, "git push --force/--delete overwrites remote history")
         }
     } else if sub == "reset" {
@@ -317,6 +317,11 @@ priv fn rule_docker(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut
             acc_add(mut acc, .Review, "$cmd compose $sub2 -v removes named volumes")
         } else if sub2 == "kill" || sub2 == "restart" || sub2 == "unpause" {
             acc_add(mut acc, .Review, "$cmd compose $sub2")
+        }
+    } else if sub == "login" {
+        if slice_contains_str(sargs, "-p") || has_long_opt(sargs, "--password") {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "$cmd login passes registry password on the command line")
         }
     } else if sub == "rm" || sub == "rmi" {
         let kind_s = if sub == "rmi" { "images" } else { "containers" }
@@ -760,6 +765,14 @@ priv fn rule_gh(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) 
     if sub == "auth" && sub2 == "token" {
         seg.info.secret = true
         acc_add(mut acc, .Review, "prints an authentication token")
+    } else if sub == "auth" && sub2 == "logout" {
+        acc_add(mut acc, .Review, "logs out of GitHub CLI")
+    } else if sub == "pr" && sub2 == "merge" {
+        acc_add(mut acc, .Review, "merges a pull request")
+    } else if sub == "workflow" && (sub2 == "run" || sub2 == "disable") {
+        acc_add(mut acc, .Review, "gh workflow $sub2 triggers or disables GitHub Actions")
+    } else if sub == "variable" && sub2 == "delete" {
+        acc_add(mut acc, .Review, "deletes repository variables")
     } else if sub == "secret" {
         if sub2 == "list" || sub2 == "get" {
             seg.info.secret = true

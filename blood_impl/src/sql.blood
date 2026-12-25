@@ -191,6 +191,8 @@ priv fn has_sql_review(text: str) -> bool {
     if find_word_seq_ci(b, ["set", "password"]) is .Some(_) { return true }
     if find_word_seq_ci(b, ["vacuum", "full"]) is .Some(_) { return true }
     if find_word_seq_ci(b, ["disable", "trigger"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["pragma", "writable_schema"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["attach", "database"]) is .Some(_) { return true }
     if has_word_ci(b, "reindex") { return true }
 
     // \bGRANT\s | \bREVOKE\s | \bLOAD\s+['"]

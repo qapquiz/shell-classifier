@@ -699,6 +699,13 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some([])
         },
         .Shell | .Interp => {
+            if cmd == "bun" && args.len() > 0 {
+                let first = first_non_flag(args)
+                match first {
+                    "add" | "install" | "i" | "remove" | "rm" | "update" | "x" | "bunx" | "pub" | "publish" | "link" | "unlink" | "pm" => return .None,
+                    _ => (),
+                }
+            }
             .Some(apply_interpreter(cmd, args, w, mut seg, depth, mut ctx, mut extras))
         },
         .Archskip => {

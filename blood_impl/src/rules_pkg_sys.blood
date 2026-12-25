@@ -1529,6 +1529,196 @@ priv fn rule_nmcli(args: [str]) -> (Verdict, Vec<str>) {
     (.NotFlagged, [])
 }
 
+// ---------------------------------------------------- macOS, tunnels, agents
+priv fn rule_diskutil(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    let sub2: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+    match sub {
+        "erasedisk" | "erasevolume" | "eraseoptical" | "zerodisk" | "randomdisk" | "secureerase" | "partitiondisk" | "reformat" | "resetfusion" => (.Risky, ["diskutil $sub erases/repartitions a disk"]),
+        "apfs" => {
+            if sub2 == "deletecontainer" || sub2 == "deletevolume" || sub2 == "erasevolume" || sub2 == "deletevolumegroup" {
+                return (.Risky, ["diskutil apfs $sub2 deletes APFS storage"])
+            }
+            if sub2 == "create" || sub2 == "addvolume" || sub2 == "resizecontainer" || sub2 == "encryptvolume" || sub2 == "decryptvolume" {
+                return (.Review, ["diskutil apfs $sub2 modifies APFS storage"])
+            }
+            (.NotFlagged, [])
+        },
+        "corestorage" => {
+            if sub2 == "delete" || sub2 == "deletevolume" { return (.Risky, ["diskutil coreStorage $sub2 deletes storage"]) }
+            if sub2 == "create" || sub2 == "revert" || sub2 == "resizevolume" { return (.Review, ["diskutil coreStorage $sub2"]) }
+            (.NotFlagged, [])
+        },
+        "unmount" | "unmountdisk" | "eject" | "mount" | "mountdisk" | "rename" | "resizevolume" | "repairdisk" | "repairvolume" | "enablejournal" | "disablejournal" => (.Review, ["diskutil $sub modifies disk/volume state"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_csrutil(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    let sub2: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+    if sub == "disable" || sub == "clear" || (sub == "authenticated-root" && sub2 == "disable") {
+        return (.Risky, ["csrutil $sub disables macOS System Integrity Protection"])
+    }
+    if sub == "enable" || sub == "netboot" || sub == "authenticated-root" {
+        return (.Review, ["csrutil $sub changes SIP configuration"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_spctl(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "--master-disable" || a == "--global-disable" || a == "--disable" {
+            return (.Risky, ["spctl $a disables macOS Gatekeeper"])
+        }
+        if a == "--add" || a == "--remove" || a == "--enable" || a == "--master-enable" || a == "--global-enable" {
+            return (.Review, ["spctl $a modifies Gatekeeper policy"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_osascript(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    acc_add(mut acc, .Review, "runs AppleScript/JXA via osascript")
+    let joined = join_slice(args, " ")
+    let jb: [u8] = joined
+    let pos: u64 = 0
+    while pos < jb.len() && find_word_seq_ci(jb[pos..jb.len()], ["do", "shell", "script"]) is .Some((_, end_rel)) {
+        let k: u64 = skip_ws(jb, pos + end_rel)
+        if k < jb.len() && (jb[k] == '"' || jb[k] == '\'') {
+            let q: u8 = jb[k]
+            let sstart: u64 = k + 1
+            let j: u64 = sstart
+            while j < jb.len() {
+                if jb[j] == '\\' && j + 1 < jb.len() { j += 2; continue }
+                if jb[j] == q { break }
+                j += 1
+            }
+            if j > sstart {
+                let inner = slice_str(joined, sstart, j)
+                let r = analyze(inner, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "osascript: ", ctx.detailed)
+            }
+            pos = if j < jb.len() { j + 1 } else { jb.len() }
+        } else {
+            pos += end_rel
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_tmutil(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = to_lower_ascii(first_non_flag(args))
+    match sub {
+        "delete" | "deleteinprogress" | "deletelocalsnapshots" => (.Risky, ["tmutil $sub deletes Time Machine backups"]),
+        "disable" | "disablelocal" | "addexclusion" | "removeexclusion" | "setdestination" | "removedestination" | "restore" | "inheritbackup" => (.Review, ["tmutil $sub modifies Time Machine configuration"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_defaults(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = to_lower_ascii(first_non_flag(args))
+    if sub == "write" || sub == "delete" || sub == "import" || sub == "rename" {
+        return (.Review, ["defaults $sub modifies macOS preferences"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_nvram(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "-c" || a == "-d" || str_contains_byte(a, '=') {
+            return (.Review, ["nvram modifies firmware NVRAM variables"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_dscl(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        let w = if ab.len() > 1 && ab[0] == '-' { slice_str(a, 1, ab.len()) } else { a.clone() }
+        match to_lower_ascii(w) {
+            "create" | "delete" | "passwd" | "append" | "merge" | "change" | "changei" => return (.Review, ["dscl modifies macOS directory services"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_pfctl(args: [str]) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    if flag_bits_has(f, 'd') || flag_bits_has(f, 'e') || flag_bits_has(f, 'f') || flag_bits_has(f, 'F') {
+        return (.Review, ["pfctl modifies macOS packet filter firewall"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_networksetup(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let la = to_lower_ascii(a)
+        let lb: [u8] = la
+        if bytes_starts_with(lb, "-set") || bytes_starts_with(lb, "-create") || bytes_starts_with(lb, "-delete") || bytes_starts_with(lb, "-remove") || bytes_starts_with(lb, "-order") {
+            return (.Review, ["networksetup modifies macOS network configuration"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_tunnel(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let sub = to_lower_ascii(first_non_flag(args))
+    if sub == "version" || sub == "help" || slice_contains_str(args, "--version") || slice_contains_str(args, "-V") || slice_contains_str(args, "--help") || slice_contains_str(args, "-h") {
+        return (.NotFlagged, [])
+    }
+    if cmd == "cloudflared" {
+        if sub == "tunnel" {
+            let ops = plain_ops(args)
+            let sub2: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+            if sub2 == "list" || sub2 == "info" { return (.NotFlagged, []) }
+            seg.info.network = true
+            seg.info.upload = true
+            return (.Review, ["cloudflared tunnel exposes local services over the internet"])
+        }
+        return (.NotFlagged, [])
+    }
+    seg.info.network = true
+    seg.info.upload = true
+    (.Review, ["exposes local services over a public tunnel ($cmd)"])
+}
+
+priv fn rule_tailscale(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let sub = to_lower_ascii(first_non_flag(args))
+    if sub == "funnel" || sub == "serve" {
+        seg.info.network = true
+        seg.info.upload = true
+        return (.Review, ["tailscale $sub exposes local services over the network"])
+    }
+    if sub == "up" {
+        for a in args {
+            let ab: [u8] = a
+            if a == "--ssh" || bytes_starts_with(ab, "--advertise-exit-node") || bytes_starts_with(ab, "--advertise-routes") || bytes_starts_with(ab, "--accept-routes") {
+                return (.Review, ["tailscale up $a changes network exposure/routing"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if sub == "set" || sub == "down" || sub == "logout" {
+        return (.Review, ["tailscale $sub changes VPN state"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_agent_cli(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "--dangerously-skip-permissions" || a == "--dangerously-bypass-approvals-and-sandbox" {
+            return (.Risky, ["$cmd $a disables AI agent safety permissions/sandbox"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
 // ------------------------------------------------ PKG_SUB / SUBCMD / SIMPLE
 priv fn rule_pkg_sub(args: [str], cmd: str) -> (Verdict, Vec<str>) {
     let vo: Vec<str> = match cmd {
@@ -1669,7 +1859,7 @@ priv fn is_subcmd_cmd(cmd: str) -> bool {
 
 priv fn is_decoder_rule_cmd(cmd: str) -> bool {
     match cmd {
-        "base64" | "b64" | "xxd" | "openssl" | "gpg" | "gpg2" | "age" | "sops" | "gzip" | "gunzip" | "zcat" | "bzip2" | "bunzip2" | "bzcat" | "xz" | "unxz" | "xzcat" | "zstd" | "unzstd" | "zstdcat" | "lz4" | "lz4cat" | "lzop" | "lzma" | "uncompress" | "basenc" | "base32" | "ascii85" | "uudecode" | "hexdump" | "unlz4" | "unlzma" | "lzcat" => true,
+        "base64" | "b64" | "xxd" | "openssl" | "gpg" | "gpg2" | "age" | "sops" | "gzip" | "gunzip" | "zcat" | "bzip2" | "bunzip2" | "bzcat" | "xz" | "unxz" | "xzcat" | "zstd" | "unzstd" | "zstdcat" | "lz4" | "lz4cat" | "lzop" | "lzma" | "uncompress" | "basenc" | "base32" | "ascii85" | "uudecode" | "hexdump" | "unlz4" | "unlzma" | "lzcat" | "rev" => true,
         _ => false,
     }
 }
@@ -1694,7 +1884,7 @@ priv fn has_rule(cmd: str) -> bool {
     }
     if lookup_simple(cmd) is .Some(_) { return true }
     match cmd {
-        "rm" | "unlink" | "chmod" | "chown" | "chgrp" | "mv" | "cp" | "ln" | "install" | "tee" | "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" | "shred" | "truncate" | "find" | "curl" | "wget" | "wget2" | "fetch" | "aria2c" | "http" | "https" | "xh" | "yt-dlp" | "youtube-dl" | "ytdlp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" | "scp" | "rsync" | "sftp" | "source" | "." | "export" | "unset" | "set" | "shopt" | "history" | "declare" | "typeset" | "echo" | "printf" | "printenv" | "kill" | "pkill" | "systemctl" | "loginctl" | "crontab" | "tar" | "unzip" | "7z" | "7za" | "7zr" | "git" | "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" | "kubectl" | "oc" | "helm" | "terraform" | "tofu" | "terragrunt" | "vagrant" | "aws" | "gcloud" | "az" | "rclone" | "gh" | "glab" | "pip" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "gem" | "rustup" | "dotnet" | "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" | "uv" | "pipx" | "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" | "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" | "dpkg" | "rpm" | "emerge" | "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" | "guix" | "conda" | "mamba" | "micromamba" | "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" | "svc" | "chkconfig" | "update-rc.d" | "rc-update" | "nginx" | "httpd" | "apachectl" | "caddy" | "rndc" | "mount" | "umount" | "fsck" | "e2fsck" | "xfs_repair" | "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" | "wipefs" | "nvme" | "hdparm" | "fio" | "badblocks" | "cryptsetup" | "mdadm" | "zfs" | "zpool" | "btrfs" | "dmsetup" | "partx" | "kpartx" | "multipath" | "mpathconf" | "iscsiadm" | "xfs_db" | "debugfs" | "blockdev" | "tune2fs" | "sdparm" | "qemu-img" | "ip" | "bridge" | "tc" | "ifconfig" | "iwconfig" | "iwpriv" | "ethtool" | "iw" | "brctl" | "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" | "sysctl" | "hostname" | "hostnamectl" | "wg" | "wg-quick" | "networkctl" | "resolvectl" | "wpa_cli" | "chronyc" | "netplan" | "ifdown" | "ssh-keygen" | "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" | "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" | "auditctl" | "dmesg" | "journalctl" | "logrotate" | "bleachbit" | "update-alternatives" | "date" | "hwclock" | "setfacl" | "setfattr" | "trust" | "certutil" | "certbot" | "acme.sh" | "softwareupdate" | "mas" | "installer" | "virt-customize" | "ansible-vault" | "timeshift" | "borg" | "restic" | "sed" | "awk" | "gawk" | "mawk" | "nawk" | "rabbitmqctl" | "kafka-acls" | "kafka-features" | "stress" | "stress-ng" | "cpuburn" | "stressapptest" | "xfs_" | "tmux" | "screen" | "fuser" | "pacman-key" | "makepkg" | "openvpn" | "route" | "xhost" | "chattr" | "nmcli" | "lftp" => true,
+        "rm" | "unlink" | "chmod" | "chown" | "chgrp" | "mv" | "cp" | "ln" | "install" | "tee" | "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" | "shred" | "truncate" | "find" | "curl" | "wget" | "wget2" | "fetch" | "aria2c" | "http" | "https" | "xh" | "yt-dlp" | "youtube-dl" | "ytdlp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" | "scp" | "rsync" | "sftp" | "source" | "." | "export" | "unset" | "set" | "shopt" | "history" | "declare" | "typeset" | "echo" | "printf" | "printenv" | "kill" | "pkill" | "systemctl" | "loginctl" | "crontab" | "tar" | "unzip" | "7z" | "7za" | "7zr" | "git" | "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" | "kubectl" | "oc" | "helm" | "terraform" | "tofu" | "terragrunt" | "vagrant" | "aws" | "gcloud" | "az" | "rclone" | "gh" | "glab" | "pip" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "gem" | "rustup" | "dotnet" | "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" | "uv" | "pipx" | "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" | "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" | "dpkg" | "rpm" | "emerge" | "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" | "guix" | "conda" | "mamba" | "micromamba" | "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" | "svc" | "chkconfig" | "update-rc.d" | "rc-update" | "nginx" | "httpd" | "apachectl" | "caddy" | "rndc" | "mount" | "umount" | "fsck" | "e2fsck" | "xfs_repair" | "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" | "wipefs" | "nvme" | "hdparm" | "fio" | "badblocks" | "cryptsetup" | "mdadm" | "zfs" | "zpool" | "btrfs" | "dmsetup" | "partx" | "kpartx" | "multipath" | "mpathconf" | "iscsiadm" | "xfs_db" | "debugfs" | "blockdev" | "tune2fs" | "sdparm" | "qemu-img" | "ip" | "bridge" | "tc" | "ifconfig" | "iwconfig" | "iwpriv" | "ethtool" | "iw" | "brctl" | "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" | "sysctl" | "hostname" | "hostnamectl" | "wg" | "wg-quick" | "networkctl" | "resolvectl" | "wpa_cli" | "chronyc" | "netplan" | "ifdown" | "ssh-keygen" | "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" | "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" | "auditctl" | "dmesg" | "journalctl" | "logrotate" | "bleachbit" | "update-alternatives" | "date" | "hwclock" | "setfacl" | "setfattr" | "trust" | "certutil" | "certbot" | "acme.sh" | "softwareupdate" | "mas" | "installer" | "virt-customize" | "ansible-vault" | "timeshift" | "borg" | "restic" | "sed" | "awk" | "gawk" | "mawk" | "nawk" | "rabbitmqctl" | "kafka-acls" | "kafka-features" | "stress" | "stress-ng" | "cpuburn" | "stressapptest" | "xfs_" | "tmux" | "screen" | "fuser" | "pacman-key" | "makepkg" | "openvpn" | "route" | "xhost" | "chattr" | "nmcli" | "lftp" | "alias" | "diskutil" | "csrutil" | "spctl" | "osascript" | "tmutil" | "defaults" | "nvram" | "dscl" | "pfctl" | "networksetup" | "ngrok" | "cloudflared" | "bore" | "localtunnel" | "lt" | "chisel" | "frpc" | "frps" | "rathole" | "tailscale" | "claude" | "codex" => true,
         _ => false,
     }
 }
@@ -1864,6 +2054,20 @@ priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut c
         "route" => rule_route(args),
         "xhost" => rule_xhost(args),
         "nmcli" => rule_nmcli(args),
+        "alias" => rule_alias(args, mut seg, depth, mut ctx, mut extras),
+        "diskutil" => rule_diskutil(args),
+        "csrutil" => rule_csrutil(args),
+        "spctl" => rule_spctl(args),
+        "osascript" => rule_osascript(args, mut seg, depth, mut ctx, mut extras),
+        "tmutil" => rule_tmutil(args),
+        "defaults" => rule_defaults(args),
+        "nvram" => rule_nvram(args),
+        "dscl" => rule_dscl(args),
+        "pfctl" => rule_pfctl(args),
+        "networksetup" => rule_networksetup(args),
+        "ngrok" | "cloudflared" | "bore" | "localtunnel" | "lt" | "chisel" | "frpc" | "frps" | "rathole" => rule_tunnel(args, mut seg, cmd),
+        "tailscale" => rule_tailscale(args, mut seg),
+        "claude" | "codex" => rule_agent_cli(args, cmd),
         _ => {
             if is_cloud_cmd(cmd) { return rule_cloud(args, mut seg, depth, mut ctx, mut extras, cmd) }
             if is_db_client(cmd) { return rule_db(args, mut seg, cmd) }

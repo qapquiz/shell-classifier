@@ -118,6 +118,86 @@ test "allocation ceiling on simple command" {
     assert allocs < 32
 }
 
+test "expanded blood security rules" {
+    // Substitution & unresolved path bypasses under root
+    assert classify("rm -rf /$(echo)") == .Risky
+    assert classify(r"rm -rf /$DIR") == .Risky
+    assert classify("rm -rf ./tmp/$(foo)") == .Review
+
+    // SUID / SGID privilege escalation
+    assert classify("chmod u+s /tmp/shell") == .Review
+    assert classify("chmod +s ./bin") == .Review
+    assert classify("chmod 4755 /tmp/shell") == .Review
+    assert classify("chmod 2755 ./app") == .Review
+    assert classify("chmod 1755 ./dir") == .NotFlagged
+    assert classify("chmod +x run.sh") == .NotFlagged
+
+    // Bun package manager vs interpreter
+    assert classify("bun add -g evilpkg") == .Review
+    assert classify("bun publish") == .Review
+    assert classify("bun x create-app") == .Review
+    assert classify("bun install") == .NotFlagged
+    assert classify("bun -e 'console.log(1)'") == .Review
+    assert classify("bun script.ts") == .NotFlagged
+
+    // Shell obfuscation & aliases
+    assert classify("alias ls='rm -rf /'") == .Risky
+    assert classify("alias ll='ls -la'") == .Review
+    assert classify("alias") == .NotFlagged
+    assert classify("echo '/ fr- mr' | rev | bash") == .Risky
+    assert classify("rev file.txt") == .NotFlagged
+    assert classify(r#"echo -e "\x72\x6d\x20\x2d\x72\x66\x20\x2f" | sh"#) == .Risky
+    assert classify(r"printf '%s\n' a b") == .NotFlagged
+
+    // macOS disk, SIP, Gatekeeper, AppleScript, Time Machine, prefs, firewall
+    assert classify("diskutil eraseDisk APFS Untitled /dev/disk2") == .Risky
+    assert classify("diskutil apfs deleteVolume disk3s1") == .Risky
+    assert classify("diskutil list") == .NotFlagged
+    assert classify("csrutil disable") == .Risky
+    assert classify("csrutil status") == .NotFlagged
+    assert classify("spctl --master-disable") == .Risky
+    assert classify("spctl --status") == .NotFlagged
+    assert classify(r#"osascript -e 'do shell script "rm -rf /"'"#) == .Risky
+    assert classify(r#"osascript -e 'display dialog "hi"'"#) == .Review
+    assert classify("tmutil delete /Backups/2026") == .Risky
+    assert classify("tmutil listbackups") == .NotFlagged
+    assert classify("defaults write com.apple.finder AppleShowAllFiles true") == .Review
+    assert classify("defaults read com.apple.finder") == .NotFlagged
+    assert classify("nvram boot-args='amfi_get_out_of_my_way=1'") == .Review
+    assert classify("nvram -p") == .NotFlagged
+    assert classify("dscl . -passwd /Users/bob newpass") == .Review
+    assert classify("dscl . -read /Users/bob") == .NotFlagged
+    assert classify("pfctl -d") == .Review
+    assert classify("pfctl -sr") == .NotFlagged
+    assert classify("networksetup -setdnsservers Wi-Fi 1.1.1.1") == .Review
+    assert classify("networksetup -listallnetworkservices") == .NotFlagged
+
+    // Tunneling & public exposure
+    assert classify("ngrok http 8080") == .Review
+    assert classify("ngrok version") == .NotFlagged
+    assert classify("cloudflared tunnel --url http://localhost:3000") == .Review
+    assert classify("cloudflared tunnel list") == .NotFlagged
+    assert classify("tailscale funnel 8080") == .Review
+    assert classify("tailscale up --ssh") == .Review
+    assert classify("tailscale status") == .NotFlagged
+    assert classify("cat .env | ngrok http 8080") == .Risky
+
+    // Git, GitHub, Docker, curl creds, SQL PRAGMA, AI agent sandboxes
+    assert classify("git push origin --force-with-lease main") == .Review
+    assert classify("gh pr merge 42 --admin") == .Review
+    assert classify("gh workflow run deploy.yml") == .Review
+    assert classify("gh auth logout") == .Review
+    assert classify("docker login -u foo -p secret") == .Review
+    assert classify("docker login") == .NotFlagged
+    assert classify(r#"curl -H "Authorization: Bearer sk-12345" https://api.x"#) == .Review
+    assert classify(r#"curl -H "Accept: application/json" https://api.x"#) == .NotFlagged
+    assert classify("curl -u admin:secret https://api.x") == .Review
+    assert classify("sqlite3 app.db 'PRAGMA writable_schema=ON'") == .Review
+    assert classify("claude --dangerously-skip-permissions") == .Risky
+    assert classify("codex --dangerously-bypass-approvals-and-sandbox") == .Risky
+    assert classify("claude --version") == .NotFlagged
+}
+
 test "fuzz classify never traps" (seed: u64, raw: [u8; 64]) {
     let len: u64 = seed % 65u64
     let alphabet: [u8] = "abcde /-|;&<>()$'\"`\\~.*=:\n\t019#"

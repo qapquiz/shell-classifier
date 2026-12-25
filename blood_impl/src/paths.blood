@@ -568,8 +568,17 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     if p == "__SUBST__" || p == "__PSUBST__" {
         return if recursive { (.Review, "recursive delete target comes from a command substitution") } else { (.NotFlagged, "") }
     }
+    if recursive && (bytes_contains_str(b, "__SUBST__") || bytes_contains_str(b, "__PSUBST__")) {
+        if bytes_starts_with(b, "/__SUBST__") || bytes_starts_with(b, "/__PSUBST__") {
+            return (.Risky, "recursive delete target expands directly under the filesystem root")
+        }
+        return (.Review, "recursive delete target comes from a command substitution")
+    }
     if b[0] == '$' {
         return if recursive { (.Review, "recursive delete of unresolved path $p") } else { (.NotFlagged, "") }
+    }
+    if recursive && bytes_starts_with(b, "/$") {
+        return (.Risky, "recursive delete of unresolved path directly under / ($p)")
     }
     match p {
         "/" | "/*" | "*/" | "/." | "//" => return (.Risky, "deletes the filesystem root"),
