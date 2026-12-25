@@ -1,0 +1,5 @@
+Package {
+    name: "shell_classifier"
+    version: "0.1.0"
+    entry: "shell_classifier.main"
+}

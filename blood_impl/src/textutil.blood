@@ -1,0 +1,501 @@
+namespace shell_classifier
+
+// Fast ASCII and byte-slice utilities (zero regex overhead).
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_lower(c: u8) -> bool {
+    c >= 'a' && c <= 'z'
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '_'
+}
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn upper_byte(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let needs_change: bool = false
+    for i in 0..n {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            needs_change = true
+            break
+        }
+    }
+    if !needs_change { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(lower_byte(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn to_upper_ascii(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let needs_change: bool = false
+    for i in 0..n {
+        if b[i] >= 'a' && b[i] <= 'z' {
+            needs_change = true
+            break
+        }
+    }
+    if !needs_change { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(upper_byte(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    let b: [u8] = s
+    bytes_eq(a, b)
+}
+
+priv fn bytes_starts_with(a: [u8], pfx: str) -> bool {
+    let p: [u8] = pfx
+    if a.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if a[i] != p[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_ends_with(a: [u8], sfx: str) -> bool {
+    let s: [u8] = sfx
+    if a.len() < s.len() { return false }
+    let off: u64 = a.len() - s.len()
+    for i in 0..s.len() {
+        if a[off + i] != s[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_starts_with_ci(a: [u8], pfx: str) -> bool {
+    let p: [u8] = pfx
+    if a.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if lower_byte(a[i]) != lower_byte(p[i]) { return false }
+    }
+    true
+}
+
+priv fn bytes_ends_with_ci(a: [u8], sfx: str) -> bool {
+    let s: [u8] = sfx
+    if a.len() < s.len() { return false }
+    let off: u64 = a.len() - s.len()
+    for i in 0..s.len() {
+        if lower_byte(a[off + i]) != lower_byte(s[i]) { return false }
+    }
+    true
+}
+
+priv fn bytes_find_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0 { return .Some(start) }
+    if start + nn > hn { return .None }
+    let first: u8 = needle[0]
+    let limit: u64 = hn - nn
+    let i: u64 = start
+    while i <= limit {
+        if hay[i] == first {
+            let ok: bool = true
+            for j in 1..nn {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_find_str(hay: [u8], needle: str) -> Option<u64> {
+    let nb: [u8] = needle
+    bytes_find_from(hay, nb, 0)
+}
+
+priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
+    bytes_find_str(hay, needle) is .Some(_)
+}
+
+priv fn bytes_find_ci_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0 { return .Some(start) }
+    if start + nn > hn { return .None }
+    let first: u8 = lower_byte(needle[0])
+    let limit: u64 = hn - nn
+    let i: u64 = start
+    while i <= limit {
+        if lower_byte(hay[i]) == first {
+            let ok: bool = true
+            for j in 1..nn {
+                if lower_byte(hay[i + j]) != lower_byte(needle[j]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_contains_ci(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    bytes_find_ci_from(hay, nb, 0) is .Some(_)
+}
+
+priv fn contains_ci(s: str, needle: str) -> bool {
+    let hb: [u8] = s
+    bytes_contains_ci(hb, needle)
+}
+
+// Search for needle with regex-like \b word boundaries (ASCII word chars) case-insensitively.
+priv fn find_word_ci_from(hay: [u8], needle: str, start: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nn: u64 = nb.len()
+    if nn == 0 { return .None }
+    let hn: u64 = hay.len()
+    let pos: u64 = start
+    while pos + nn <= hn {
+        if bytes_find_ci_from(hay, nb, pos) is .Some(idx) {
+            let left_ok: bool = idx == 0 || !is_word_byte(hay[idx - 1])
+            let end_idx: u64 = idx + nn
+            let right_ok: bool = end_idx == hn || !is_word_byte(hay[end_idx])
+            if left_ok && right_ok { return .Some(idx) }
+            pos = idx + 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn has_word_ci(hay: [u8], needle: str) -> bool {
+    find_word_ci_from(hay, needle, 0) is .Some(_)
+}
+
+// Case-sensitive \b needle \b
+priv fn find_word_cs_from(hay: [u8], needle: str, start: u64) -> Option<u64> {
+    let nb: [u8] = needle
+    let nn: u64 = nb.len()
+    if nn == 0 { return .None }
+    let hn: u64 = hay.len()
+    let pos: u64 = start
+    while pos + nn <= hn {
+        if bytes_find_from(hay, nb, pos) is .Some(idx) {
+            let left_ok: bool = idx == 0 || !is_word_byte(hay[idx - 1])
+            let end_idx: u64 = idx + nn
+            let right_ok: bool = end_idx == hn || !is_word_byte(hay[end_idx])
+            if left_ok && right_ok { return .Some(idx) }
+            pos = idx + 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn has_word_cs(hay: [u8], needle: str) -> bool {
+    find_word_cs_from(hay, needle, 0) is .Some(_)
+}
+
+priv fn bytes_find_byte_from(hay: [u8], ch: u8, start: u64) -> Option<u64> {
+    for i in start..hay.len() {
+        if hay[i] == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bytes_rfind_byte(hay: [u8], ch: u8) -> Option<u64> {
+    let i: u64 = hay.len()
+    while i > 0 {
+        i -= 1
+        if hay[i] == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_contains_byte(s: str, ch: u8) -> bool {
+    let b: [u8] = s
+    bytes_find_byte_from(b, ch, 0) is .Some(_)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_signed_int(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    let start: u64 = if b[0] == '-' { 1 } else { 0 }
+    if start >= b.len() { return false }
+    for i in start..b.len() {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if is_ascii_space(b[i]) { return true }
+    }
+    false
+}
+
+priv fn is_blank(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !is_ascii_space(b[i]) { return false }
+    }
+    true
+}
+
+priv fn trim_bytes_range(b: [u8]) -> (u64, u64) {
+    let s: u64 = 0
+    let e: u64 = b.len()
+    while s < e && is_ascii_space(b[s]) { s += 1 }
+    while e > s && is_ascii_space(b[e - 1]) { e -= 1 }
+    (s, e)
+}
+
+priv fn join_spaces(words: Vec<str>) -> str {
+    if words.len() == 0 { return "" }
+    if words.len() == 1 { return words[0].clone() }
+    let cap: u64 = 0
+    for w in words { cap += w.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(words[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn join_spaces_from(words: Vec<str>, start: u64) -> str {
+    if start >= words.len() { return "" }
+    if start + 1 == words.len() { return words[start].clone() }
+    let cap: u64 = 0
+    for i in start..words.len() { cap += words[i].len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in start..words.len() {
+        if i > start { out.push_byte(' ') }
+        out.push_str(words[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn join_slice(words: [str], sep: str) -> str {
+    if words.len() == 0 { return "" }
+    if words.len() == 1 { return words[0].clone() }
+    let cap: u64 = 0
+    for w in words { cap += w.len() + sep.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..words.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(words[i])
+    }
+    out.into_str_lossy()
+}
+
+// Python shlex.quote / shlex.join equivalent.
+priv fn is_shlex_safe_byte(c: u8) -> bool {
+    is_ascii_alnum(c) || c == '_' || c == '@' || c == '%' || c == '+' || c == '=' || c == ':' || c == ',' || c == '.' || c == '/' || c == '-'
+}
+
+priv fn shlex_quote_into(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    if b.len() == 0 {
+        out.push_str("''")
+        return
+    }
+    let safe: bool = true
+    for i in 0..b.len() {
+        if !is_shlex_safe_byte(b[i]) {
+            safe = false
+            break
+        }
+    }
+    if safe {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('\'')
+    for i in 0..b.len() {
+        if b[i] == '\'' {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.push_byte('\'')
+}
+
+priv fn shlex_join(words: [str]) -> str {
+    if words.len() == 0 { return "" }
+    let cap: u64 = 0
+    for w in words { cap += w.len() + 3 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte(' ') }
+        shlex_quote_into(mut out, words[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn base_cmd(name: str) -> str {
+    let b: [u8] = name
+    if b.len() > 0 && b[0] == '~' { return name.clone() }
+    if bytes_rfind_byte(b, '/') is .Some(idx) {
+        let out = std.bytes.Bytes.with_capacity(b.len() - idx - 1)
+        out.push_bytes(b[(idx + 1)..b.len()])
+        return out.into_str_lossy()
+    }
+    name.clone()
+}
+
+priv fn is_url(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n < 5 { return false }
+    if !is_ascii_alpha(b[0]) { return false }
+    let i: u64 = 1
+    while i < n && (is_ascii_alnum(b[i]) || b[i] == '+' || b[i] == '.' || b[i] == '-') {
+        i += 1
+    }
+    if i + 3 >= n { return false }
+    if b[i] != ':' || b[i + 1] != '/' || b[i + 2] != '/' { return false }
+    // Must have at least 1 non-whitespace char after :// and no whitespace
+    let rest: u64 = i + 3
+    if rest >= n { return false }
+    for k in rest..n {
+        if is_ascii_space(b[k]) { return false }
+    }
+    true
+}
+
+priv fn has_script_ext(s: str) -> bool {
+    let b: [u8] = s
+    if bytes_rfind_byte(b, '.') is .Some(dot) {
+        let ext_len: u64 = b.len() - dot
+        if ext_len < 3 || ext_len > 9 { return false }
+        let e = to_lower_ascii(slice_str(s, dot, b.len()))
+        return match e {
+            ".sh" | ".bash" | ".zsh" | ".ksh" | ".py" | ".pl" | ".rb" | ".js" | ".mjs" | ".cjs" | ".ts" | ".php" | ".lua" | ".run" | ".bin" | ".exe" | ".appimage" | ".jar" | ".tcl" | ".awk" | ".cmd" | ".bat" | ".ps1" | ".vbs" | ".so" | ".dll" | ".dylib" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn partition_eq(s: str) -> (str, bool, str) {
+    let b: [u8] = s
+    if bytes_find_byte_from(b, '=', 0) is .Some(idx) {
+        let lhs = std.bytes.Bytes.with_capacity(idx)
+        lhs.push_bytes(b[0..idx])
+        let rhs = std.bytes.Bytes.with_capacity(b.len() - idx - 1)
+        rhs.push_bytes(b[(idx + 1)..b.len()])
+        return (lhs.into_str_lossy(), true, rhs.into_str_lossy())
+    }
+    (s.clone(), false, "")
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str {
+    let b: [u8] = s
+    let f: u64 = if from > b.len() { b.len() } else { from }
+    let t: u64 = if to > b.len() { b.len() } else { to }
+    if t <= f { return "" }
+    if s.is_char_boundary(f) && s.is_char_boundary(t) {
+        let v: view str = s[f..t]
+        return v.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(t - f)
+    out.push_bytes(b[f..t])
+    out.into_str_lossy()
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn slice_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn is_assign_var(w: str) -> Option<str> {
+    // ^([A-Za-z_][A-Za-z0-9_]*)(\+)?=
+    let b: [u8] = w
+    let n: u64 = b.len()
+    if n < 2 { return .None }
+    if !(is_ascii_alpha(b[0]) || b[0] == '_') { return .None }
+    let i: u64 = 1
+    while i < n && (is_ascii_alnum(b[i]) || b[i] == '_') {
+        i += 1
+    }
+    if i < n && b[i] == '=' {
+        return .Some(slice_str(w, 0, i))
+    }
+    if i + 1 < n && b[i] == '+' && b[i + 1] == '=' {
+        return .Some(slice_str(w, 0, i))
+    }
+    .None
+}
+
+priv fn is_secret_var_name(name: str) -> bool {
+    let b: [u8] = name
+    bytes_contains_ci(b, "secret") || bytes_contains_ci(b, "token") || bytes_contains_ci(b, "passw") || bytes_contains_ci(b, "api_key") || bytes_contains_ci(b, "apikey") || bytes_contains_ci(b, "access_key") || bytes_contains_ci(b, "accesskey") || bytes_contains_ci(b, "private_key") || bytes_contains_ci(b, "privatekey") || bytes_contains_ci(b, "credential")
+}

@@ -1,0 +1,643 @@
+namespace shell_classifier
+
+// Wrapper unwrapping (sudo, su, ssh, eval, xargs, env, timeout, shells, interpreters, etc.)
+
+@derive(Copy, Eq)
+pub enum WrapKind {
+    Sudo
+    Su
+    Sg
+    Runuser
+    Ssh
+    Eval
+    Xargs
+    Parallel
+    Env
+    Timeout
+    Watch
+    Flock
+    Script
+    Chrt
+    PidOrPlain
+    Perf
+    Proot
+    Machinectl
+    Ansible
+    Shell
+    Interp
+    Archskip
+    Subrun
+    Secretwrap
+    Plain
+}
+
+pub struct WrapperSpec {
+    pub kind: WrapKind
+    pub floor: Verdict = .NotFlagged
+    pub reason: str = ""
+    pub value_opts: Vec<str> = []
+    pub skip_pos: u64 = 0
+    pub inline: Vec<str> = []
+}
+
+priv fn has_wrapper(cmd: str) -> bool {
+    if is_shell(cmd) { return true }
+    match cmd {
+        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "chroot" | "systemd-nspawn" | "su" | "runuser" | "sg" | "newgrp" | "machinectl" | "sshpass" | "ssh" | "ansible" | "eval" | "env" | "nohup" | "setsid" | "time" | "nice" | "ionice" | "taskset" | "chrt" | "flock" | "script" | "stdbuf" | "timeout" | "watch" | "strace" | "ltrace" | "valgrind" | "perf" | "unbuffer" | "command" | "builtin" | "exec" | "arch" | "setarch" | "linux32" | "linux64" | "proot" | "bwrap" | "firejail" | "parallel" | "xargs" | "busybox" | "toybox" | "systemd-run" | "doppler" | "infisical" | "op" | "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit" | "Rscript" | "tclsh" | "wish" | "expect" | "powershell" | "pwsh" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "npx" | "bunx" | "uvx" | "pnpx" | "envconsul" | "chamber" | "aws-vault" | "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" | "conda" | "mamba" | "micromamba" | "mise" | "asdf" => true,
+        _ => false,
+    }
+}
+
+priv fn lookup_wrapper(cmd: str) -> Option<WrapperSpec> {
+    if is_shell(cmd) {
+        return .Some(WrapperSpec {
+            kind: .Shell,
+            value_opts: ["-o", "--rcfile", "--init-file", "-O"],
+            inline: ["-c"],
+        })
+    }
+    match cmd {
+        "sudo" => .Some(WrapperSpec {
+            kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (sudo)",
+            value_opts: ["-u", "--user", "-g", "--group", "-h", "--host", "-C", "--close-from", "-D", "--chdir", "-R", "--chroot", "-T", "--command-timeout", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user"],
+        }),
+        "sudoedit" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "edits files with elevated privileges (sudoedit)" }),
+        "doas" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (doas)", value_opts: ["-u", "--user", "-C", "--config", "-L"] }),
+        "pkexec" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (pkexec)", value_opts: ["--user", "-u", "--disable-internal-agent"] }),
+        "run0" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with elevated privileges (run0)", value_opts: ["--user", "--group", "--unit", "--property", "--shell", "--quiet", "--no-ask-password", "--nice", "--cpu-affinity"] }),
+        "nsenter" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "enters another process's namespaces (nsenter)", value_opts: ["-t", "--target", "-S", "--setuid", "-G", "--setgid", "-w", "--wd", "-r", "--root", "-W", "--wdns", "--preservenamespaces"] }),
+        "unshare" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs in new namespaces (unshare)", value_opts: ["--map-user", "--map-group", "--map-auto-user", "--setgroups", "--root", "-R", "--wd", "-w", "--propagation"] }),
+        "chroot" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, reason: "runs with a different root filesystem (chroot)", value_opts: ["--userspec", "-u", "--user", "-g", "--groups", "--skip-chdir"], skip_pos: 1 }),
+        "systemd-nspawn" => .Some(WrapperSpec {
+            kind: .Sudo, floor: .Review, reason: "runs a command inside a container (systemd-nspawn)",
+            value_opts: ["-D", "--directory", "--image", "-i", "--machine", "-M", "--uuid", "--bind", "-B", "--tmpfs", "--overlay", "--ro-bind", "--network-interface", "--network-macvlan", "--network-bridge", "--network-veth", "--port", "-p", "--private-users-ownership", "-u", "--user", "--hostname", "--unit", "-U", "--property", "--slice", "--setenv", "-E", "--bind-user", "--kill-signal", "--settings-override", "--load-credential", "--set-credential", "--chdir", "--cap", "--drop-capability", "--system-call-filter", "--resolv-conf", "--timezone", "--rlimit", "--oom-score-adjust", "--inaccessible", "--pivot-root"],
+        }),
+        "su" => .Some(WrapperSpec { kind: .Su, floor: .Review, reason: "switches user (su)", value_opts: ["-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-c", "--command"] }),
+        "runuser" => .Some(WrapperSpec { kind: .Runuser, floor: .Review, reason: "runs a command as another user (runuser)", value_opts: ["-u", "--user", "-g", "--group", "-G", "--supp-group", "-c", "--command", "-s", "--shell", "-w", "--whitelist-environment"] }),
+        "sg" => .Some(WrapperSpec { kind: .Sg, floor: .Review, reason: "runs a command under another group (sg)", value_opts: ["-c", "--command"] }),
+        "newgrp" => .Some(WrapperSpec { kind: .Su, floor: .Review, reason: "switches group (newgrp)", value_opts: ["-l", "--login"] }),
+        "machinectl" => .Some(WrapperSpec { kind: .Machinectl, floor: .Review, reason: "enters a container (machinectl shell)", value_opts: ["-M", "--machine", "-p", "--property", "-H", "--host", "--kill-who", "--signal", "-s", "--uid", "-U", "-E", "--setenv", "--working-directory"] }),
+        "sshpass" => .Some(WrapperSpec { kind: .Plain, floor: .Review, reason: "password supplied on the command line (sshpass)", value_opts: ["-p", "--password", "-P", "--prompt", "-e", "--env-number", "-f", "--file", "-v"] }),
+        "ssh" => .Some(WrapperSpec {
+            kind: .Ssh,
+            value_opts: ["-i", "--identity-file", "-F", "--config", "-p", "--port", "-l", "--login", "-J", "--jump", "-o", "--option", "-D", "-L", "-R", "-b", "--bind-address", "-c", "--cipher", "-e", "--escape", "-m", "--mac", "-S", "-W", "-w", "-B", "-I", "-E", "--user", "--host-key-algorithms", "--proxy", "--ssh-option", "--certificate-file", "--ca", "--remote-command", "-Q", "-O"],
+        }),
+        "ansible" => .Some(WrapperSpec {
+            kind: .Ansible, floor: .Review, reason: "runs a module on remote hosts (ansible)",
+            value_opts: ["-i", "--inventory-file", "-m", "--module-name", "-a", "--args", "-u", "--user", "--become-user", "--become-method", "-e", "--extra-vars", "-f", "--forks", "-l", "--limit", "-t", "--tags", "--skip-tags", "--private-key", "--connection", "-c", "--timeout", "-T", "--vault-id", "--vault-password-file", "--ssh-common-args", "--ssh-extra-args", "--tree"],
+        }),
+        "eval" => .Some(WrapperSpec { kind: .Eval }),
+        "env" => .Some(WrapperSpec { kind: .Env, value_opts: ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"] }),
+        "nohup" | "setsid" | "command" | "builtin" | "busybox" | "toybox" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" => .Some(WrapperSpec { kind: .Plain }),
+        "time" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-o", "--output", "-f", "--format"] }),
+        "nice" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-n", "--adjustment"] }),
+        "ionice" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"] }),
+        "taskset" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-c", "--cpu-list", "-p", "--pid", "-a", "--all-tasks"] }),
+        "chrt" => .Some(WrapperSpec { kind: .Chrt, value_opts: ["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline", "-p", "--pid"] }),
+        "flock" => .Some(WrapperSpec { kind: .Flock, value_opts: ["-w", "--wait", "-E", "--conflict-exit-code", "-c", "--command"] }),
+        "script" => .Some(WrapperSpec { kind: .Flock, value_opts: ["-O", "--log-limit", "-c", "--command", "--log-in", "--log-out"] }),
+        "stdbuf" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-i", "--input", "-o", "--output", "-e", "--error"] }),
+        "timeout" => .Some(WrapperSpec { kind: .Timeout, value_opts: ["-s", "--signal", "-k", "--kill-after"] }),
+        "watch" => .Some(WrapperSpec { kind: .Watch, value_opts: ["-n", "--interval"] }),
+        "strace" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-o", "--output", "-e", "--expr", "-p", "--attach", "-s", "--string-limit", "-u", "--user", "-b", "--detach-on", "-E", "--env", "-A", "--output-separately", "-O", "--output-pids"] }),
+        "ltrace" => .Some(WrapperSpec { kind: .PidOrPlain, value_opts: ["-e", "--expr", "-o", "--output", "-p", "--pid", "-s", "--limit", "-n", "--indent"] }),
+        "valgrind" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--suppressions", "--log-file", "--xml-file", "--log-socket", "--child-command-line"] }),
+        "perf" => .Some(WrapperSpec { kind: .Perf }),
+        "unbuffer" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-P", "--prefix"] }),
+        "exec" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-a", "--name"] }),
+        "arch" => .Some(WrapperSpec { kind: .Archskip, value_opts: ["-v", "--version", "-h", "--help"] }),
+        "setarch" | "linux32" | "linux64" => .Some(WrapperSpec { kind: .Plain, skip_pos: 1 }),
+        "proot" => .Some(WrapperSpec { kind: .Proot, value_opts: ["-r", "--rootfs", "-R", "--rootfs-id", "-b", "--bind", "-B", "--bind-id", "-w", "--cwd", "-i", "--change-id", "-u", "--user-id", "-g", "--group-id", "-q", "--qemu", "-k", "--kernel-release"] }),
+        "bwrap" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--bind", "-b", "--bind-try", "--dev-bind", "--dev-bind-try", "--ro-bind", "--ro-bind-try", "--proc", "--dev", "--tmpfs", "--mqueue", "--dir", "--file", "--bind-data", "--ro-bind-data", "--symlink", "--chdir", "--setenv", "--unsetenv", "--chmod", "--size", "--args", "--log-level", "--log-file", "--block-fd", "--info-fd", "--json-status-fd", "--userns-block-fd", "--seccomp-fd", "--add-seccomp-fd", "--cap-bound", "--hostname", "--uid", "--gid"] }),
+        "firejail" => .Some(WrapperSpec { kind: .Plain, value_opts: ["--profile", "--ignore", "--bandwidth", "--nice", "--cpu", "--env", "--ip", "--net", "--netmask", "--defaultgw", "--dns", "--hostname", "--hosts-file", "--name", "--x11", "--dbus", "--protocol", "--shell", "--join", "--join-or-start", "--timeout", "--rlimit", "--output", "--tmpfs", "--bind", "--mnt", "--overlay", "--whitelist", "--blacklist", "--read-only", "--read-write", "--noexec", "--private-etc", "--private-bin", "--private-lib", "--private-opt", "--private-srv", "--private-var", "--private-run", "--private-dev", "--private-tmp", "--fsfilter", "--caps", "--seccomp", "--trace", "--appimage", "--include", "--postexec", "--or", "--and", "--not", "--wait", "--shutdown", "--tree", "--list", "--top", "--netstats", "--audit", "--debug"] }),
+        "parallel" => .Some(WrapperSpec { kind: .Parallel, value_opts: ["-j", "--jobs", "-n", "--max-lines", "-d", "--delimiter", "-E", "-s", "--block-size", "-L", "--max-args", "--results", "-a", "--arg-file", "--workdir", "--tmpdir", "--timeout", "--retries", "--delay", "--joblog", "--memfree", "--memsuspend", "--nice", "--tagstring", "-S", "--sshlogin", "--sshloginfile", "--return", "--basefile", "--env", "--colsep", "--arg-sep", "--recend", "--recstart", "--shard", "--group", "--halt-on-error", "--halt", "--header", "-P", "--profile"] }),
+        "xargs" => .Some(WrapperSpec { kind: .Xargs, value_opts: ["-n", "--max-args", "-d", "--delimiter", "-E", "-s", "--max-chars", "-L", "--max-lines", "-P", "--max-procs", "-a", "--arg-file", "-I", "--replace", "-i", "--process-slot-var"] }),
+        "systemd-run" => .Some(WrapperSpec { kind: .Plain, value_opts: ["-p", "--property", "--unit", "-u", "--uid", "--gid", "--slice", "--slice-inherit", "--description", "--service-type", "-E", "--setenv", "--working-directory", "--node", "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-calendar", "--on-clock-timer", "--timer-property", "-C", "--copy", "-o", "--output", "-e", "--error", "-i", "--input", "--task", "--machine", "-M", "-S", "--shell", "-P", "--priority", "--nice", "--cpu-affinity", "--ioschedulingclass", "--expand-environment", "--working-dir"] }),
+        "doppler" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (doppler run)", value_opts: ["--api-host", "--api-port", "--configuration", "-c", "--project", "-p", "--config", "--environment", "--raw", "--silent", "-s", "--no-cache", "--no-read-env", "--timeout", "--debug", "-d", "--tls", "--tls-verify", "--dns-caching", "--user-agent", "--json", "--output", "-o", "--format", "-f", "--plain", "--copy", "--only-filenames", "--no-exit-on-missing", "--checksum", "--max-duration", "--unmask", "--escape", "--name", "--password", "--file", "--path", "--number-of-days", "--save-to-project"] }),
+        "infisical" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (infisical run)", value_opts: ["--token", "-t", "--domain", "-d", "--env", "-e", "--projectId", "--project-id", "--path", "-p", "--secret-overrides", "--unset", "--export", "--format", "-f", "--silent", "--plain", "--verbose", "--site", "--chart", "--gateway", "--auto", "--strict", "--case", "--single-line", "--include-keys", "--natural", "--read-from-file", "--log-level", "--user-agent", "--quiet"] }),
+        "op" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (op run)", value_opts: ["--account", "--cache", "--session", "--vault", "--format", "-f", "--raw", "--expires-in", "--formatted", "--fields", "-F", "--label", "-l", "--verify", "-q", "--quiet", "--version", "--encoding", "-E", "--iso-timestamp", "--include-archive", "--multipart", "--output", "-o"] }),
+        "python" | "python3" | "python2" | "pypy" | "pypy3" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-W", "-X", "--check-hash-based-pycs", "--warn"], inline: ["-c"] }),
+        "perl" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-I", "-M", "-m", "-C", "-D", "-E", "-0", "-i", "-l", "-a", "-F", "-s", "-S", "-u", "-U", "-T", "-t", "-d", "-w", "-W", "-X", "-c", "-n", "-p", "-v"], inline: ["-e"] }),
+        "ruby" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-I", "-r", "-C", "-F", "-K", "-E", "--require", "--include", "--encoding", "--debug", "-i", "-n", "-p", "-a", "-l", "-s", "-x", "-y", "-0", "-c", "-w", "-W", "-d", "-T", "-U", "-v"], inline: ["-e"] }),
+        "node" | "nodejs" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-r", "--require", "--max-old-space-size", "--stack-trace-limit", "--inspect", "--inspect-brk", "--conditions", "--openssl-config", "--use-largepages", "--snapshot-blob", "--build-snapshot", "--completion-bash", "--redirect-warnings", "--report-include", "--report-exclude", "--report-directory", "--report-filename", "--heapsnapshot-signal", "--diagnostic-dir", "--tls-keylog", "--experimental-loader", "--import", "--experimental-default-type", "--frozen-intrinsics", "--localstorage-file"], inline: ["-e", "-p", "--eval", "--print"] }),
+        "bun" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-e", "--inspect", "--inspect-wait", "--inspect-brk", "--hot", "--watch", "--smol", "--compile", "--bunfile", "--env-file", "-c", "--cwd", "--install", "--no-install", "--silent", "--print", "-p"], inline: ["-e", "--eval", "--print"] }),
+        "php" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-c", "-d", "-z", "-t", "--define", "--ini", "--rfc2616-headers", "-f", "--file"], inline: ["-r"] }),
+        "lua" | "luajit" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-E", "-l", "--require", "-i", "-v", "-w", "-e"], inline: ["-e"] }),
+        "Rscript" => .Some(WrapperSpec { kind: .Interp, value_opts: ["--default-packages", "--max-vsize", "--max-nsize", "--min-vsize", "--min-nsize", "--ppsize", "--args", "--vanilla", "--no-save", "--no-restore", "--no-environ", "--no-site-file", "--no-init-file", "--no-readline", "--save", "--restore", "--quiet", "--slave", "--interactive", "--verbose", "-e"], inline: ["-e"] }),
+        "tclsh" => .Some(WrapperSpec { kind: .Interp }),
+        "wish" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-file", "-encoding", "-name", "-display", "-geometry", "-colormap", "-visual", "-use"] }),
+        "expect" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-f", "-d", "-D", "-i", "-n", "-N", "-q", "-v", "-b", "-h", "-"], inline: ["-c"] }),
+        "powershell" | "pwsh" => .Some(WrapperSpec { kind: .Interp, value_opts: ["-ExecutionPolicy", "-ex", "-ep", "-WorkingDirectory", "-wd", "-CustomPipeName", "-InputFormat", "-inp", "-if", "-OutputFormat", "-o", "-of", "-Version", "-v", "-ConfigurationName", "-SettingsFile", "-WindowStyle", "-w", "-Command", "-c", "-File", "-f", "-EncodedCommand", "-enc", "-e", "-EncodedArguments", "-encodedarguments", "-ea", "-SSHServerMode", "-sshs", "-SubscriptionId", "-sid", "-Authentication", "-AuthenticationMethod", "-am", "-DomainName", "-dn", "-CertificateThumbprint", "-cert", "-CertificatePassword", "-Port", "-Username", "-user", "-HostName"], inline: ["-Command", "-c"] }),
+        "npx" | "bunx" | "uvx" | "pnpx" => .Some(WrapperSpec {
+            kind: .Plain, floor: .Review, reason: "downloads and runs package code ($cmd)",
+            value_opts: ["-p", "--package", "-c", "--call", "-q", "--quiet", "--yes", "-y", "--no-install", "--shell-mode", "-s", "--node-options", "--python", "--from", "--with", "--index-url", "-i", "--extra-index-url", "--refresh", "--cache-dir", "--no-cache", "--isolated", "--no-project", "--directory", "--project", "-C", "--all-extras", "--no-all-extras", "--extra", "--no-extra", "--dev", "--no-dev", "--index-strategy", "--keyring-provider", "--allow-insecure-host", "--no-progress", "--verbose", "-v", "--offline", "--no-config", "--no-env-file", "--env-file", "--python-platform", "--python-version", "--break-system-packages"],
+        }),
+        "envconsul" => .Some(WrapperSpec { kind: .Plain, floor: .Review, reason: "injects secrets into the command's environment (envconsul)", value_opts: ["-prefix", "-secret", "-config", "-consul", "-token", "-vault", "-sane", "-once", "-retry", "-interval", "-upcase", "-kill", "-timeout"] }),
+        "chamber" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects secrets into the command's environment (chamber exec)", value_opts: ["--backend", "--region", "-b", "-s", "--service", "--num-retries", "-q", "--quiet", "-c", "--debug"] }),
+        "aws-vault" => .Some(WrapperSpec { kind: .Secretwrap, floor: .Review, reason: "injects AWS credentials into the command's environment (aws-vault exec)", value_opts: ["--backend", "-b", "--debug", "-d", "--prompt", "-p", "--mfa-token", "-m", "--mfa-serial", "-M", "--session-ttl", "--assume-role-ttl", "--no-session", "--region", "-r", "--json", "-j", "--version", "-v", "--help", "-h", "--profiles-dir", "--cache-dir", "--cache-session", "--cache-server", "--cache", "--driver"] }),
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => .Some(WrapperSpec {
+            kind: .Subrun,
+            value_opts: ["-C", "--directory", "--project", "--python", "-p", "--quiet", "-v", "--verbose", "-n", "--no-interaction", "--cache-dir", "--index-url", "-i", "--extra-index-url", "--keyring-provider", "--lock", "--no-lock", "--env-file", "-e", "--profile", "-f", "--file", "--config", "--plugin", "--all-groups", "--group", "-G", "--dev", "-D", "--prod", "--only", "--with", "--without", "-q", "--active", "--no-editable", "--editable", "--frozen", "--no-cache", "--color", "--no-color", "--progress", "--no-progress", "-o", "--output", "--format", "--json", "--pretty", "--top", "--sort", "--reverse", "--long", "--l", "--short", "--why", "--tree", "--invert", "--depth", "--all", "--deprecated", "--pre", "--prerelease", "--outdated", "--latest", "--upgrade", "--dry-run", "--diff", "--strict", "--no-strict", "--show", "--full", "--local", "--global", "--system", "--site", "--types"],
+        }),
+        "conda" | "mamba" | "micromamba" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["-n", "--name", "-p", "--prefix", "-c", "--channel", "--env", "--root", "--file", "--platform"] }),
+        "mise" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["-C", "--cd", "-p", "--profile", "--file", "-f", "--tool", "-t", "--json", "--raw", "--global", "--local"] }),
+        "asdf" => .Some(WrapperSpec { kind: .Subrun, value_opts: ["--plugin", "-p"] }),
+        _ => .None,
+    }
+}
+
+priv fn has_xargs_placeholder(tokens: Vec<str>) -> bool {
+    // \{\}|\{[a-zA-Z_]+\}|\{\d+\}
+    for t in tokens {
+        let b: [u8] = t
+        let n: u64 = b.len()
+        let i: u64 = 0
+        while i < n {
+            if b[i] == '{' {
+                if i + 1 < n && b[i + 1] == '}' { return true }
+                let j: u64 = i + 1
+                let all_alpha: bool = j < n
+                let all_digit: bool = j < n
+                while j < n && b[j] != '}' {
+                    if !(is_ascii_alpha(b[j]) || b[j] == '_') { all_alpha = false }
+                    if !is_ascii_digit(b[j]) { all_digit = false }
+                    j += 1
+                }
+                if j < n && b[j] == '}' && j > i + 1 && (all_alpha || all_digit) {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn is_arch_name(s: str) -> bool {
+    match s {
+        "x86_64" | "i386" | "i486" | "i586" | "i686" | "x86" | "aarch64" | "riscv32" | "riscv64" | "ppc" | "ppc64" | "ppcle" | "ppc64le" | "s390" | "s390x" | "mips" | "mips64" | "loongarch" | "loongarch64" => return true,
+        _ => (),
+    }
+    let b: [u8] = s
+    if bytes_starts_with(b, "arm") {
+        let k: u64 = 3
+        if k < b.len() && b[k] == 'v' { k += 1 }
+        if k < b.len() && b[k] >= '3' && b[k] <= '8' {
+            k += 1
+            if k == b.len() || (k + 1 == b.len() && b[k] == 'l') { return true }
+        }
+    }
+    false
+}
+
+priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> Vec<str> {
+    let inline_flags = w.inline.view_of()
+    let inline_chars = value_opt_short_bits(inline_flags)
+    let value_short = value_opt_short_bits(w.value_opts.view_of())
+
+    let script: Option<str> = .None
+    let inline_code: Option<str> = .None
+    let module: Option<str> = .None
+    let encoded: bool = false
+    let stdin_flag: bool = false
+    let interactive: bool = false
+    let after: Vec<str> = []
+
+    let i: u64 = 0
+    let n: u64 = args.len()
+    let cmd_b: [u8] = cmd
+    let is_py: bool = bytes_starts_with(cmd_b, "python")
+    let is_pwsh: bool = bytes_starts_with(cmd_b, "pwsh") || cmd == "powershell"
+
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            if i + 1 < n { script = .Some(args[i + 1].clone()) }
+            break
+        }
+        if slice_contains_str(inline_flags, a) {
+            inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (name, has_eq, val) = partition_eq(a)
+            if slice_contains_str(inline_flags, name) {
+                inline_code = .Some(if has_eq { val } else if i + 1 < n { args[i + 1].clone() } else { "" })
+                break
+            }
+            if name == "--module" && is_py {
+                module = .Some(if has_eq { val } else if i + 1 < n { args[i + 1].clone() } else { "" })
+                let start_after: u64 = if has_eq { i + 1 } else { i + 2 }
+                for j in start_after..n { after.push(args[j].clone()) }
+                break
+            }
+            if name == "--file" {
+                if has_eq {
+                    script = .Some(val)
+                } else if i + 1 < n {
+                    script = .Some(args[i + 1].clone())
+                }
+                break
+            }
+            if name == "--encodedcommand" || name == "--encodedarguments" || name == "-enc" || name == "--enc" {
+                encoded = true
+                break
+            }
+            if name == "--interactive" || name == "--login" {
+                interactive = true
+            }
+            i += 1
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            let hit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if flag_bits_has(inline_chars, ab[k]) {
+                    hit = .Some(k)
+                    break
+                }
+            }
+            if hit is .Some(hk) {
+                if hk + 1 < ab.len() {
+                    inline_code = .Some(slice_str(a, hk + 1, ab.len()))
+                } else {
+                    inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
+                }
+                break
+            }
+            if is_py {
+                if bytes_find_byte_from(ab, 'm', 1) is .Some(mk) {
+                    let has_tail: bool = mk + 1 < ab.len()
+                    module = .Some(if has_tail { slice_str(a, mk + 1, ab.len()) } else if i + 1 < n { args[i + 1].clone() } else { "" })
+                    let start_after: u64 = if has_tail { i + 1 } else { i + 2 }
+                    for j in start_after..n { after.push(args[j].clone()) }
+                    break
+                }
+            }
+            if is_pwsh {
+                // strip leading/trailing '-'
+                let ds: u64 = 0
+                let de: u64 = ab.len()
+                while ds < de && ab[ds] == '-' { ds += 1 }
+                while de > ds && ab[de - 1] == '-' { de -= 1 }
+                let stripped = slice_str(a, ds, de)
+                if stripped == "e" || stripped == "enc" || stripped == "ea" {
+                    encoded = true
+                    break
+                }
+                if stripped == "f" || stripped == "file" {
+                    if i + 1 < n { script = .Some(args[i + 1].clone()) }
+                    break
+                }
+            }
+            if bytes_find_byte_from(ab, 'i', 1) is .Some(_) {
+                if is_shell(cmd) || cmd == "python" || cmd == "python3" || cmd == "node" || cmd == "nodejs" || cmd == "lua" || cmd == "php" || cmd == "ruby" {
+                    interactive = true
+                }
+            }
+            if bytes_find_byte_from(ab, 's', 1) is .Some(_) && is_shell(cmd) {
+                stdin_flag = true
+            }
+            let vhit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if flag_bits_has(value_short, ab[k]) {
+                    vhit = .Some(k)
+                    break
+                }
+            }
+            if vhit is .Some(vk) {
+                if vk < ab.len() - 1 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        script = .Some(a.clone())
+        break
+    }
+
+    if encoded {
+        seg_add_one(mut seg, .Risky, "encoded (obfuscated) command passed to the interpreter")
+        return []
+    }
+    if inline_code is .Some(code) {
+        if w.kind == .Shell {
+            let r = analyze(code, depth + 1, mut ctx)
+            absorb_into(mut seg, mut extras, move r, "$cmd -c: ")
+            return []
+        }
+        if cmd == "perl" {
+            let fb = flag_chars(args)
+            if flag_bits_has(fb, 'i') || flag_bits_has(fb, 'p') {
+                if i < n {
+                    for j in (i + 1)..n {
+                        let f = args[j]
+                        let fb2: [u8] = f
+                        if fb2.len() == 0 || fb2[0] != '-' {
+                            let (s2, why) = write_target_sev(f)
+                            seg_add_one(mut seg, s2, why)
+                        }
+                    }
+                }
+                if check_inline_risky(code) is .Some(why) {
+                    seg_add_one(mut seg, .Risky, why)
+                }
+                return []
+            }
+        }
+        let (v, why) = inline_code_sev(code, ctx)
+        seg_add_many(mut seg, v, why)
+        return []
+    }
+    if module is .Some(m) {
+        let bm = base_cmd(m)
+        if bm == "pip" || bm == "pip3" || bm == "pip2" {
+            let out: Vec<str> = ["pip"]
+            out.append_move(move after)
+            return out
+        }
+        return []
+    }
+    if script is .Some(sc) {
+        if sc != "-" {
+            let p = norm(sc)
+            seg.info.executes = true
+            if sc == "__PSUBST__" {
+                seg_add_one(mut seg, if ctx.ps_net { .Risky } else { .Review }, "executes the output of a process substitution")
+            } else if sc == "__SUBST__" {
+                seg_add_one(mut seg, if ctx.net_subst { .Risky } else { .Review }, "executes the output of a command substitution")
+            } else if is_url(sc) {
+                seg_add_one(mut seg, .Risky, "executes code fetched from a URL")
+            } else if is_temp_norm(p) {
+                seg_add_one(mut seg, .Review, "executes a script from a world-writable directory")
+            }
+            return []
+        }
+    }
+    if interactive && !stdin_flag {
+        return []
+    }
+    seg.info.interpreter_stdin = true
+    []
+}
+
+priv fn slice_vec_from(xs: Vec<str>, start: u64) -> Vec<str> {
+    if start >= xs.len() { return [] }
+    let out: Vec<str> = Vec.with_capacity(xs.len() - start)
+    for i in start..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> Option<Vec<str>> {
+    let vo = w.value_opts.view_of()
+    match w.kind {
+        .Sudo => {
+            seg.info.sudo = true
+            let (rest, seen) = split_opts(args, vo)
+            for s in seen {
+                if s == "-i" || s == "-s" || s == "--login" || s == "--shell" {
+                    let msg = "${w.reason} (opens an interactive shell)"
+                    seg_add_one(mut seg, w.floor, msg)
+                    return .Some([])
+                }
+            }
+            let is_edit: bool = cmd == "sudoedit"
+            for s in seen {
+                if s == "-e" || s == "--edit" { is_edit = true }
+            }
+            if is_edit {
+                seg_add_one(mut seg, .Review, "edits files with elevated privileges")
+                return .Some([])
+            }
+            let after = slice_vec_from(rest, w.skip_pos)
+            let msg = if after.len() > 0 { w.reason.clone() } else { "${w.reason} (interactive shell)" }
+            seg_add_one(mut seg, w.floor, msg)
+            .Some(move after)
+        },
+        .Su | .Sg | .Runuser => {
+            seg.info.sudo = true
+            let payload = opt_value(args, ["-c", "--command"])
+            if payload is .None {
+                for a in args {
+                    if a == "--help" || a == "-h" || a == "--version" || a == "-V" {
+                        return .Some([])
+                    }
+                }
+            }
+            let (rest, _) = split_opts(args, vo)
+            if payload is .Some(p) {
+                seg_add_one(mut seg, w.floor, w.reason)
+                let r = analyze(p, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "$cmd -c: ")
+                return .Some([])
+            }
+            if w.kind == .Runuser && rest.len() > 0 {
+                seg_add_one(mut seg, w.floor, w.reason)
+                return .Some(move rest)
+            }
+            let msg = "${w.reason} (interactive shell)"
+            seg_add_one(mut seg, w.floor, msg)
+            .Some([])
+        },
+        .Ssh => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() >= 2 {
+                seg.info.network = true
+                seg.info.upload = true
+                seg_add_one(mut seg, .Review, "runs a command on a remote host")
+                let remote_cmd = join_spaces_from(rest, 1)
+                let r = analyze(remote_cmd, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "ssh: ")
+            }
+            .Some([])
+        },
+        .Eval => {
+            seg_add_one(mut seg, .Review, "eval executes a string as shell code")
+            if slice_contains_str(args, "__SUBST__") {
+                if ctx.net_subst {
+                    seg_add_one(mut seg, .Risky, "eval executes output fetched from the network")
+                }
+                if ctx.secret_subst {
+                    seg.info.secret = true
+                }
+            }
+            let joined = join_slice(args, " ")
+            let r = analyze(joined, depth + 1, mut ctx)
+            absorb_into(mut seg, mut extras, move r, "eval: ")
+            .Some([])
+        },
+        .Xargs | .Parallel => {
+            let (rest, _) = split_opts(args, vo)
+            let trimmed: Vec<str> = if w.kind == .Parallel {
+                let cut: u64 = rest.len()
+                for i in 0..rest.len() {
+                    if rest[i] == ":::" || rest[i] == "::::" {
+                        cut = i
+                        break
+                    }
+                }
+                let t: Vec<str> = Vec.with_capacity(cut)
+                for i in 0..cut { t.push(rest[i].clone()) }
+                t
+            } else {
+                rest
+            }
+            if trimmed.len() == 0 {
+                return if w.kind == .Xargs { .Some(["echo"]) } else { .Some([]) }
+            }
+            if !has_xargs_placeholder(trimmed) && is_path_consumer(base_cmd(trimmed[0])) {
+                trimmed.push("?")
+            }
+            .Some(move trimmed)
+        },
+        .Env => {
+            let (rest, _) = split_opts(args, vo)
+            let stripped = strip_prefix_words(rest, mut seg)
+            if stripped.len() == 0 {
+                seg.info.secret = true
+                seg_add_one(mut seg, .Review, "prints the environment (may expose secrets)")
+            }
+            .Some(move stripped)
+        },
+        .Timeout => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 && is_dur_token(rest[0]) {
+                return .Some(slice_vec_from(rest, 1))
+            }
+            .Some(move rest)
+        },
+        .Watch => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() == 1 && has_whitespace(rest[0]) {
+                let r = analyze(rest[0], depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "watch: ")
+                return .Some([])
+            }
+            .Some(move rest)
+        },
+        .Flock | .Script => {
+            let payload = opt_value(args, ["-c", "--command"])
+            if payload is .Some(p) {
+                let r = analyze(p, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "$cmd: ")
+                return .Some([])
+            }
+            if w.kind == .Flock {
+                let (rest, _) = split_opts(args, vo)
+                if rest.len() >= 2 { return .Some(slice_vec_from(rest, 1)) }
+                return .Some([])
+            }
+            .Some([])
+        },
+        .Chrt => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 && is_all_digits(rest[0]) {
+                return .Some(slice_vec_from(rest, 1))
+            }
+            .Some(move rest)
+        },
+        .PidOrPlain => {
+            let (rest, seen) = split_opts(args, vo)
+            for s in seen {
+                if s == "-p" || s == "--pid" || s == "-P" || s == "--pgid" || s == "-u" || s == "--uid" || s == "--attach" {
+                    return .Some([])
+                }
+            }
+            .Some(slice_vec_from(rest, w.skip_pos))
+        },
+        .Perf => {
+            for i in 0..args.len() {
+                if args[i] == "--" {
+                    let out: Vec<str> = []
+                    for j in (i + 1)..args.len() { out.push(args[j].clone()) }
+                    return .Some(move out)
+                }
+            }
+            .Some([])
+        },
+        .Proot => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 {
+                let rb: [u8] = rest[0]
+                if str_contains_byte(rest[0], '/') || (rb.len() > 0 && rb[0] == '~') {
+                    return .Some(slice_vec_from(rest, 1))
+                }
+            }
+            .Some(move rest)
+        },
+        .Machinectl => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 && (rest[0] == "shell" || rest[0] == "login") {
+                seg_add_one(mut seg, .Review, "enters a container")
+                let r2 = slice_vec_from(rest, 1)
+                if r2.len() >= 3 { return .Some(slice_vec_from(r2, 2)) }
+                if r2.len() == 2 { return .Some(slice_vec_from(r2, 1)) }
+                return .Some([])
+            }
+            .None
+        },
+        .Ansible => {
+            seg.info.network = true
+            seg.info.upload = true
+            let mod_name = opt_value(args, ["-m"]) ?? "command"
+            let a_val = opt_value(args, ["-a"])
+            if (mod_name == "shell" || mod_name == "command" || mod_name == "raw" || mod_name == "script") && a_val is .Some(av) {
+                seg_add_one(mut seg, .Review, "runs a module on remote hosts (ansible $mod_name)")
+                let r = analyze(av, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "ansible: ")
+            } else {
+                seg_add_one(mut seg, .Review, "runs a module on remote hosts (ansible)")
+            }
+            .Some([])
+        },
+        .Shell | .Interp => {
+            .Some(apply_interpreter(cmd, args, w, mut seg, depth, mut ctx, mut extras))
+        },
+        .Archskip => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 && is_arch_name(rest[0]) {
+                return .Some(slice_vec_from(rest, 1))
+            }
+            .Some(move rest)
+        },
+        .Subrun => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 {
+                let sub = to_lower_ascii(rest[0])
+                if sub == "run" || sub == "exec" {
+                    let inner = slice_vec_from(rest, 1)
+                    if inner.len() > 0 && inner[0] == "--" {
+                        return .Some(slice_vec_from(inner, 1))
+                    }
+                    return .Some(move inner)
+                }
+            }
+            .None
+        },
+        .Secretwrap => {
+            let (rest, _) = split_opts(args, vo)
+            if rest.len() > 0 {
+                let sub = to_lower_ascii(rest[0])
+                if sub == "run" || sub == "exec" || sub == "inject" {
+                    seg_add_one(mut seg, w.floor, w.reason)
+                    let inner = slice_vec_from(rest, 1)
+                    if inner.len() > 0 && inner[0] == "--" {
+                        return .Some(slice_vec_from(inner, 1))
+                    }
+                    return .Some(move inner)
+                }
+            }
+            .None
+        },
+        .Plain => {
+            let (rest, _) = split_opts(args, vo)
+            if w.floor != .NotFlagged {
+                seg_add_one(mut seg, w.floor, w.reason)
+            }
+            .Some(slice_vec_from(rest, w.skip_pos))
+        },
+    }
+}

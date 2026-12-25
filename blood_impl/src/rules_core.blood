@@ -1,0 +1,1241 @@
+namespace shell_classifier
+
+// Core command rules: filesystem, network transfer, shell builtins, archives, sed/awk, decoders.
+
+priv fn scan_opt_kind_lookup(table: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in table {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn scan_short_kind_lookup(table: [(u8, str)], ch: u8) -> Option<str> {
+    for (k, v) in table {
+        if k == ch { return .Some(v.clone()) }
+    }
+    .None
+}
+
+// Equivalent of Python _scan_opts: returns Vec<(Option<str>, str)> where .None = positional, .Some("flag") = ignored long opt.
+priv fn scan_opts(args: [str], short_tbl: [(u8, str)], long_tbl: [(str, str)]) -> Vec<(Option<str>, str)> {
+    let out: Vec<(Option<str>, str)> = Vec.with_capacity(args.len())
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..n { out.push((.None, args[j].clone())) }
+            return out
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (name, has_eq, val) = partition_eq(a)
+            let kind_opt = scan_opt_kind_lookup(long_tbl, name)
+            if kind_opt is .None {
+                out.push((.Some("flag"), move name))
+                i += 1
+                continue
+            }
+            if kind_opt is .Some(kind) {
+                let v: str = if has_eq {
+                    i += 1
+                    val
+                } else {
+                    let nv: str = if i + 1 < n { args[i + 1].clone() } else { "" }
+                    i += 2
+                    nv
+                }
+                out.push((.Some(move kind), move v))
+            }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            let consumed_next: bool = false
+            for k in 1..ab.len() {
+                if scan_short_kind_lookup(short_tbl, ab[k]) is .Some(kind) {
+                    if k + 1 < ab.len() {
+                        out.push((.Some(move kind), slice_str(a, k + 1, ab.len())))
+                    } else {
+                        let nv: str = if i + 1 < n { args[i + 1].clone() } else { "" }
+                        out.push((.Some(move kind), move nv))
+                        consumed_next = true
+                    }
+                    break
+                }
+            }
+            i += if consumed_next { 2 } else { 1 }
+            continue
+        }
+        out.push((.None, a.clone()))
+        i += 1
+    }
+    out
+}
+
+priv fn rule_rm(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.delete = true
+    let acc = new_acc()
+    if slice_contains_str(args, "--no-preserve-root") {
+        acc_add(mut acc, .Risky, "rm disables root protection (--no-preserve-root)")
+    }
+    let fb = flag_chars(args)
+    let rec: bool = flag_bits_has(fb, 'r') || flag_bits_has(fb, 'R') || has_long_opt(args, "--recursive")
+    let ops = operands(args, [])
+    for t in ops {
+        let (s, why) = delete_path_sev(t, rec)
+        acc_add(mut acc, s, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_unlink(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.delete = true
+    let acc = new_acc()
+    let ops = operands(args, [])
+    for t in ops {
+        let (s, why) = delete_path_sev(t, false)
+        acc_add(mut acc, s, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn is_octal_world_writable(mode: str) -> bool {
+    let b: [u8] = mode
+    if b.len() < 3 || b.len() > 4 { return false }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '7' { return false }
+    }
+    let last: u8 = b[b.len() - 1]
+    last == '2' || last == '3' || last == '6' || last == '7'
+}
+
+priv fn rule_chmod(args: [str]) -> (Verdict, Vec<str>) {
+    let rec: bool = has_short_flag(args, 'R') || has_long_opt(args, "--recursive")
+    let ops = operands(args, ["--reference", "--from"])
+    let mode: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+    let acc = new_acc()
+    let ww_match: bool = match mode {
+        "777" | "a+rwx" | "o+rwx" | "o+w" | "o+wx" | "o+wt" | "go+w" | "a+w" | "g+w" | "a-x" | "u-x" | "go-x" | "-x" | "a-rwx" | "u-rwx" => true,
+        _ => is_octal_world_writable(mode),
+    }
+    if ops.len() > 1 {
+        for i in 1..ops.len() {
+            let (s, why) = perm_target_sev(ops[i], rec)
+            acc_add(mut acc, s, why)
+        }
+        if ww_match {
+            acc_add(mut acc, .Review, "sets permissive/odd permissions ($mode)")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_chown(args: [str]) -> (Verdict, Vec<str>) {
+    let rec: bool = has_short_flag(args, 'R') || has_long_opt(args, "--recursive")
+    let ops = operands(args, ["--reference", "--from"])
+    let acc = new_acc()
+    if ops.len() > 1 {
+        for i in 1..ops.len() {
+            let (s, why) = perm_target_sev(ops[i], rec)
+            acc_add(mut acc, s, why)
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_mv(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-t", "--target-directory", "-S", "--suffix", "-o", "--owner", "-g", "--group", "-Z", "--context"])
+    let tgt = opt_value(args, ["-t", "--target-directory"])
+    let dest: str = ""
+    let src_end: u64 = 0
+    if tgt is .Some(tv) {
+        dest = tv
+        src_end = ops.len()
+    } else if ops.len() > 0 {
+        dest = ops[ops.len() - 1].clone()
+        src_end = ops.len() - 1
+    } else {
+        return acc_into_result(move acc)
+    }
+    for i in 0..src_end {
+        let p = norm(ops[i])
+        let pb: [u8] = p
+        if is_top_system_dir_norm(p) || p == "~" || p == "~/" || p == r"$HOME" || is_critical_file_norm(p) || bytes_starts_with(pb, "/etc/") || bytes_starts_with(pb, "/usr/") || bytes_starts_with(pb, "/bin/") || bytes_starts_with(pb, "/sbin/") || bytes_starts_with(pb, "/lib") || bytes_starts_with(pb, "/boot/") || bytes_starts_with(pb, "/var/lib") {
+            acc_add(mut acc, .Risky, "moves system path $p")
+        }
+    }
+    let (sv, why) = dest_dir_sev(dest)
+    acc_add(mut acc, sv, why)
+    acc_into_result(move acc)
+}
+
+priv fn rule_cp(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-t", "--target-directory", "-S", "--suffix", "-o", "--owner", "-g", "--group", "--backup"])
+    let tgt = opt_value(args, ["-t", "--target-directory"])
+    let dest: str = ""
+    let src_end: u64 = 0
+    if tgt is .Some(tv) {
+        dest = tv
+        src_end = ops.len()
+    } else if ops.len() > 0 {
+        dest = ops[ops.len() - 1].clone()
+        src_end = ops.len() - 1
+    } else {
+        return acc_into_result(move acc)
+    }
+    for i in 0..src_end {
+        if is_block_device(ops[i]) {
+            let s = ops[i]
+            acc_add(mut acc, .Review, "copies raw block device $s")
+        }
+    }
+    let (sv, why) = dest_dir_sev(dest)
+    acc_add(mut acc, sv, why)
+    acc_into_result(move acc)
+}
+
+priv fn rule_ln(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-t", "--target-directory", "-S", "--suffix", "-T", "-s", "-f", "-n", "-b", "-v", "-i", "-P", "-L", "-H", "-r"])
+    let tgt = opt_value(args, ["-t", "--target-directory"])
+    let dest_opt: Option<str> = if tgt is .Some(tv) {
+        .Some(tv)
+    } else if ops.len() > 0 {
+        .Some(ops[ops.len() - 1].clone())
+    } else {
+        .None
+    }
+    if dest_opt is .Some(dest) {
+        let (sv, why) = write_target_sev(dest)
+        acc_add(mut acc, sv, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_install(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-t", "--target-directory", "-m", "--mode", "-o", "--owner", "-g", "--group", "-p", "--preserve-timestamps", "-b", "-S", "--suffix", "-C", "--compare", "--backup-dir", "-D", "-d", "-v", "-Z", "--context"])
+    let tgt = opt_value(args, ["-t", "--target-directory"])
+    let dest_opt: Option<str> = if tgt is .Some(tv) {
+        .Some(tv)
+    } else if ops.len() > 0 {
+        .Some(ops[ops.len() - 1].clone())
+    } else {
+        .None
+    }
+    if dest_opt is .Some(dest) {
+        let (sv, why) = dest_dir_sev(dest)
+        acc_add(mut acc, sv, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_tee(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let targets = operands(args, [])
+    let all_clean_file: bool = targets.len() > 0
+    for t in targets {
+        let (sv, why) = write_target_sev(t)
+        acc_add(mut acc, sv, why)
+        if sv != .NotFlagged || is_stream_target(t) {
+            all_clean_file = false
+        }
+    }
+    if all_clean_file {
+        seg.writes_file = true
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_dd(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    acc_add(mut acc, .Review, "dd performs raw block-level copying")
+    let of_val: Option<str> = .None
+    let if_val: Option<str> = .None
+    for a in args {
+        let ab: [u8] = a
+        if of_val is .None && bytes_starts_with(ab, "of=") {
+            of_val = .Some(slice_str(a, 3, ab.len()))
+        }
+        if if_val is .None && bytes_starts_with(ab, "if=") {
+            if_val = .Some(slice_str(a, 3, ab.len()))
+        }
+    }
+    if of_val is .Some(of) {
+        if of.len() > 0 {
+            let (sv, why) = write_target_sev(of)
+            acc_add(mut acc, sv, why)
+        }
+    }
+    if if_val is .Some(iff) {
+        if iff.len() > 0 && is_block_device(iff) {
+            acc_add(mut acc, .Review, "reads raw block device $iff")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_shred(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.delete = true
+    let acc = new_acc()
+    acc_add(mut acc, .Review, "securely erases files (shred)")
+    let ops = operands(args, ["-n", "--iterations", "-s", "--size"])
+    for t in ops {
+        if is_block_device(t) {
+            acc_add(mut acc, .Risky, "erases raw block device $t")
+        } else {
+            let (sv, why) = delete_path_sev(t, false)
+            acc_add(mut acc, sv, why)
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_truncate(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-s", "--size", "-r", "--reference"])
+    for t in ops {
+        let (sv, why) = write_target_sev(t)
+        acc_add(mut acc, sv, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_find(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let roots: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n && (args[i] == "-H" || args[i] == "-L" || args[i] == "-P") { i += 1 }
+    while i < n && (args[i] == "-D" || args[i] == "-O") { i += 2 }
+    while i < n {
+        let ab: [u8] = args[i]
+        if ab.len() > 0 && ab[0] == '-' { break }
+        roots.push(args[i].clone())
+        i += 1
+    }
+    let root: str = if roots.len() > 0 { roots[0].clone() } else { "." }
+    seg.info.find_root = .Some(root.clone())
+    let rb: [u8] = root
+    let relative_root: bool = root == "." || root == "./" || !(rb.len() > 0 && (rb[0] == '/' || rb[0] == '~'))
+    while i < n {
+        let a = args[i]
+        if a == "-delete" {
+            seg.info.delete = true
+            let (sv, why) = delete_path_sev(root, true)
+            if why.len() > 0 {
+                acc_add(mut acc, sv, "find -delete under $root: $why")
+            }
+            i += 1
+        } else if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" {
+            let j: u64 = i + 1
+            let cmd: Vec<str> = []
+            while j < n && args[j] != ";" && args[j] != "+" {
+                cmd.push(args[j].clone())
+                j += 1
+            }
+            if cmd.len() > 0 {
+                let c0 = base_cmd(cmd[0])
+                let has_braces: bool = vec_contains_str(cmd, "{}")
+                if (c0 == "rm" || c0 == "rmdir" || c0 == "unlink" || c0 == "shred") && has_braces {
+                    seg.info.delete = true
+                    if c0 == "shred" {
+                        acc_add(mut acc, .Review, "find $a shreds every matched file")
+                    } else if !relative_root {
+                        let (sv, why) = delete_path_sev(root, true)
+                        if why.len() > 0 {
+                            acc_add(mut acc, sv, "find $a deletes under $root: $why")
+                        }
+                    }
+                } else {
+                    let sub_cmd: Vec<str> = Vec.with_capacity(cmd.len())
+                    for c in cmd {
+                        if c == "{}" { sub_cmd.push(root.clone()) } else { sub_cmd.push(c.clone()) }
+                    }
+                    let (s2, ex2) = classify_segment(sub_cmd.view_of(), depth + 1, mut ctx)
+                    extras.append_move(move ex2)
+                    union_info(mut seg.info, s2.info)
+                    let prefixed: Vec<str> = Vec.with_capacity(s2.reasons.len())
+                    for r in s2.reasons { prefixed.push("find $a: $r") }
+                    acc_add_many(mut acc, s2.verdict, prefixed)
+                    if is_interpreter(base_cmd(sub_cmd[0])) {
+                        acc_add(mut acc, .Review, "find $a runs an interpreter on every matched file")
+                    }
+                }
+            }
+            i = j + 1
+        } else if a == "-fprint" || a == "-fprint0" || a == "-fls" {
+            if i + 1 < n {
+                let (sv, why) = write_target_sev(args[i + 1])
+                if why.len() > 0 { acc_add(mut acc, sv, "find $a: $why") }
+            }
+            i += 2
+        } else if a == "-fprintf" {
+            if i + 1 < n {
+                let (sv, why) = write_target_sev(args[i + 1])
+                if why.len() > 0 { acc_add(mut acc, sv, "find -fprintf: $why") }
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn upload_value(mut acc: Acc, mut info: SegInfo, val: str) {
+    info.upload = true
+    let vb: [u8] = val
+    let vn: u64 = vb.len()
+    let srcs: Vec<str> = []
+    let start: u64 = 0
+    while start <= vn {
+        let end: u64 = start
+        while end < vn && vb[end] != ';' && vb[end] != ',' { end += 1 }
+        let part = slice_str(val, start, end)
+        let pb: [u8] = part
+        // Search last '@' or '<'
+        let last_at: Option<u64> = .None
+        for k in 0..pb.len() {
+            if pb[k] == '@' || pb[k] == '<' { last_at = .Some(k) }
+        }
+        let src: str = if last_at is .Some(ai) {
+            slice_str(part, ai + 1, pb.len()).trim()
+        } else if str_contains_byte(part, '/') && !str_contains_byte(part, '=') && !bytes_starts_with(pb, "http://") && !bytes_starts_with(pb, "https://") {
+            part.trim()
+        } else {
+            ""
+        }
+        let sb: [u8] = src
+        if sb.len() >= 2 && sb[0] == '{' && sb[sb.len() - 1] == '}' {
+            let inner = slice_str(src, 1, sb.len() - 1)
+            for x in inner.split(",") {
+                srcs.push(x.trim())
+            }
+        } else if src.len() > 0 {
+            srcs.push(move src)
+        }
+        if end == vn { break }
+        start = end + 1
+    }
+    for src in srcs {
+        if src.len() > 0 && src != "-" && is_sensitive(src) {
+            acc_add(mut acc, .Risky, "uploads sensitive file $src")
+        }
+        if src.len() > 0 && is_block_device(src) {
+            acc_add(mut acc, .Risky, "uploads raw block device $src")
+        }
+    }
+}
+
+priv fn rule_curl(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let acc = new_acc()
+    let wrote_file: bool = false
+    let short_tbl: [(u8, str); 8] = [
+        ('o', "write"), ('D', "write"), ('T', "upload_src"), ('d', "upload"),
+        ('F', "upload"), ('K', "read"), ('c', "write"), ('b', "read")
+    ]
+    let long_tbl: [(str, str); 23] = [
+        ("--output", "write"), ("--dump-header", "write"), ("--output-dir", "write"),
+        ("--trace-ascii", "write"), ("--trace-locations", "write"), ("--trace", "write"),
+        ("--etag-save", "write"), ("--upload-file", "upload_src"), ("--data", "upload"),
+        ("--data-binary", "upload"), ("--data-raw", "upload"), ("--data-urlencode", "upload"),
+        ("--data-ascii", "upload"), ("--json", "upload"), ("--form", "upload"),
+        ("--form-string", "upload"), ("--config", "read"), ("--cookie-jar", "write"),
+        ("--alt-svc", "write"), ("--hsts", "write"), ("--stderr", "write"),
+        ("--libcurl", "write"), ("--continue-at", "read")
+    ]
+    let scanned = scan_opts(args, short_tbl, long_tbl)
+    for (k_opt, val) in scanned {
+        if k_opt is .Some(kind) {
+            if kind == "write" {
+                let (sv, why) = write_target_sev(val)
+                acc_add(mut acc, sv, why)
+                if sv == .NotFlagged && !is_stream_target(val) { wrote_file = true }
+            } else if kind == "upload" {
+                upload_value(mut acc, mut seg.info, val)
+            } else if kind == "upload_src" {
+                seg.info.upload = true
+                if val != "-" && is_sensitive(val) { acc_add(mut acc, .Risky, "uploads sensitive file $val") }
+                if val != "-" && is_block_device(val) { acc_add(mut acc, .Risky, "uploads raw block device $val") }
+            } else if kind == "read" {
+                if is_sensitive(val) {
+                    seg.info.secret = true
+                    acc_add(mut acc, .Review, "reads sensitive file $val")
+                }
+            }
+        } else if is_url(val) {
+            let vb: [u8] = val
+            if !(bytes_starts_with(vb, "http://") || bytes_starts_with(vb, "https://") || bytes_starts_with(vb, "ftp://") || bytes_starts_with(vb, "sftp://") || bytes_starts_with(vb, "scp://") || bytes_starts_with(vb, "file://")) {
+                if bytes_find_str(vb, "://") is .Some(si) {
+                    let sch = slice_str(val, 0, si)
+                    acc_add(mut acc, .Review, "unusual URL scheme ($sch://)")
+                }
+            }
+        }
+    }
+    if wrote_file || has_opt_list(args, ["O", "--remote-name", "--remote-header-name", "J"]) {
+        seg.info.fetch = true
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_wget(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let acc = new_acc()
+    let wrote_file: bool = false
+    let explicit: bool = false
+    let short_tbl: [(u8, str); 5] = [('O', "write"), ('P', "write"), ('o', "write"), ('a', "write"), ('i', "read")]
+    let long_tbl: [(str, str); 16] = [
+        ("--output-document", "write"), ("--directory-prefix", "write"), ("--output-file", "write"),
+        ("--append-output", "write"), ("--input-file", "read"), ("--post-file", "upload"),
+        ("--body-file", "upload"), ("--post-data", "upload"), ("--body-data", "upload"),
+        ("--config", "read"), ("--load-cookies", "read"), ("--save-cookies", "write"),
+        ("--warc-file", "write"), ("--warc-cdx-file", "write"), ("--warc-dedup-file", "write"),
+        ("--default-page", "write")
+    ]
+    let scanned = scan_opts(args, short_tbl, long_tbl)
+    for (k_opt, val) in scanned {
+        if k_opt is .Some(kind) {
+            if kind == "write" {
+                let (sv, why) = write_target_sev(val)
+                acc_add(mut acc, sv, why)
+                explicit = true
+                if sv == .NotFlagged && !is_stream_target(val) { wrote_file = true }
+            } else if kind == "upload" {
+                upload_value(mut acc, mut seg.info, val)
+            } else if kind == "read" {
+                if is_sensitive(val) {
+                    seg.info.secret = true
+                    acc_add(mut acc, .Review, "reads sensitive file $val")
+                }
+            }
+        }
+    }
+    if !explicit && !has_opt_list(args, ["spider", "O"]) {
+        wrote_file = true
+    }
+    if wrote_file {
+        seg.info.fetch = true
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_netcat(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.netcat = true
+    seg.info.network = true
+    seg.info.upload = true
+    let acc = new_acc()
+    let exec_flag: bool = has_short_flag(args, 'e') || has_opt_list(args, ["--exec", "--sh-exec", "--lua-exec", "-c"])
+    if !exec_flag {
+        for a in args {
+            let ab: [u8] = a
+            if bytes_contains_str(ab, "EXEC:") || bytes_contains_str(ab, "SYSTEM:") || bytes_contains_str(ab, "exec:") || bytes_contains_str(ab, "system:") {
+                exec_flag = true
+                break
+            }
+        }
+    }
+    if exec_flag {
+        acc_add(mut acc, .Risky, "binds a command/shell to a network connection")
+    } else if has_opt_list(args, ["l", "--listen", "--listen-now", "-k"]) || contains_ci(join_slice(args, " "), "listen") {
+        acc_add(mut acc, .Review, "opens a network listener (nc/socat)")
+    } else {
+        acc_add(mut acc, .Review, "raw network pipe (nc/socat): can tunnel or exfiltrate data")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_telnet(mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    seg.info.upload = true
+    (.NotFlagged, [])
+}
+
+priv fn rule_scp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    seg.info.upload = true
+    let acc = new_acc()
+    let short_tbl: [(u8, str); 23] = [
+        ('i', "id"), ('P', "v"), ('o', "v"), ('c', "v"), ('F', "v"), ('l', "v"), ('S', "v"), ('B', "v"),
+        ('D', "v"), ('J', "v"), ('W', "v"), ('C', "v"), ('3', "f"), ('4', "f"), ('6', "f"), ('q', "f"),
+        ('r', "f"), ('p', "f"), ('t', "f"), ('v', "f"), ('O', "f"), ('A', "f"), ('k', "f")
+    ]
+    let long_tbl: [(str, str); 10] = [
+        ("--identity-file", "id"), ("--port", "v"), ("--option", "v"), ("--config", "v"),
+        ("--jump", "v"), ("--bind-address", "v"), ("--cipher", "v"), ("--ssh-option", "v"),
+        ("--certificate-file", "id"), ("--ca", "id")
+    ]
+    for (k_opt, val) in scan_opts(args, short_tbl, long_tbl) {
+        if k_opt is .None {
+            if is_sensitive(val) { acc_add(mut acc, .Risky, "copies sensitive file over the network ($val)") }
+            if is_block_device(val) { acc_add(mut acc, .Risky, "copies raw block device over the network ($val)") }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_rsync(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let acc = new_acc()
+    let short_tbl: [(u8, str); 10] = [
+        ('e', "v"), ('b', "v?"), ('M', "v"), ('f', "v"), ('A', "f"), ('X', "f"), ('I', "f"), ('n', "f"), ('z', "f"), ('v', "f")
+    ]
+    let long_tbl: [(str, str); 36] = [
+        ("--exclude", "v"), ("--include", "v"), ("--filter", "v"), ("--files-from", "v"), ("--chmod", "v"),
+        ("--chown", "v"), ("--usermap", "v"), ("--groupmap", "v"), ("--rsh", "v"), ("--rsync-path", "v"),
+        ("--password-file", "id"), ("--config", "v"), ("--write-batch", "v"), ("--only-write-batch", "v"),
+        ("--read-batch", "v"), ("--iconv", "v"), ("--max-size", "v"), ("--min-size", "v"),
+        ("--skip-compress", "v"), ("--compress-level", "v"), ("--out-format", "v"), ("--log-file", "v"),
+        ("--sockopts", "v"), ("--timeout", "v"), ("--contimeout", "v"), ("--temp-dir", "v"),
+        ("--backup-dir", "v"), ("--suffix", "v"), ("--compare-dest", "v"), ("--copy-dest", "v"),
+        ("--link-dest", "v"), ("--partial-dir", "v"), ("--info", "v"), ("--debug", "v"),
+        ("--modify-window", "v"), ("--remote-option", "v")
+    ]
+    let ops: Vec<str> = []
+    for (k_opt, val) in scan_opts(args, short_tbl, long_tbl) {
+        if k_opt is .None {
+            if is_sensitive(val) { acc_add(mut acc, .Risky, "syncs sensitive file to/from a remote host ($val)") }
+            if is_block_device(val) { acc_add(mut acc, .Risky, "syncs raw block device ($val)") }
+            ops.push(val.clone())
+        }
+    }
+    if ops.len() > 0 {
+        let dest = ops[ops.len() - 1]
+        let (sv, why) = dest_dir_sev(dest)
+        acc_add(mut acc, sv, why)
+        let db: [u8] = dest
+        if db.len() > 0 && db[0] != '/' {
+            let first_slash = bytes_find_byte_from(db, '/', 0)
+            let head_end: u64 = if first_slash is .Some(si) { si } else { db.len() }
+            if bytes_find_byte_from(db[0..head_end], ':', 0) is .Some(_) {
+                seg.info.upload = true
+            }
+        }
+        let has_del: bool = false
+        for a in args {
+            let ab: [u8] = a
+            if a == "--delete" || bytes_starts_with(ab, "--delete") {
+                has_del = true
+                break
+            }
+        }
+        if has_del {
+            let p = norm(dest)
+            if is_top_system_dir_norm(p) || has_system_dir_prefix_norm(p) || p == "~" || p == "~/" || p == r"$HOME" {
+                acc_add(mut acc, .Risky, "rsync --delete into a system/home path (removes files not present at the source)")
+            } else if slice_contains_str(args, "--delete-excluded") {
+                acc_add(mut acc, .Review, "rsync --delete-excluded removes excluded files at the destination")
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_sftp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    seg.info.upload = true
+    let acc = new_acc()
+    for t in operands(args, ["-b", "-P", "-i", "-o", "-R", "-F", "-B", "-D", "-l", "-s"]) {
+        if is_sensitive(t) { acc_add(mut acc, .Risky, "transfers sensitive file over sftp ($t)") }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_source(args: [str], mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<str>) {
+    seg.info.executes = true
+    let ops = operands(args, [])
+    if ops.len() == 0 { return (.NotFlagged, []) }
+    let p = ops[0]
+    if p == "__PSUBST__" {
+        return (if ctx.ps_net { .Risky } else { .Review }, ["sources the output of a process substitution"])
+    }
+    if p == "__SUBST__" {
+        return (if ctx.net_subst { .Risky } else { .Review }, ["sources the output of a command substitution"])
+    }
+    if is_url(p) { return (.Risky, ["sources a script from a URL"]) }
+    if is_temp(p) { return (.Review, ["sources a script from a world-writable directory"]) }
+    (.NotFlagged, [])
+}
+
+priv fn rule_export(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let ops = operands(args, ["-n", "-f", "-p"])
+    if ops.len() == 0 {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "prints the environment (may expose secrets)")
+    }
+    for a in args {
+        if is_assign_var(a) is .Some(name) {
+            if is_hist_env(name) {
+                acc_add(mut acc, .Review, "sets $name (disables shell history)")
+            } else if is_sensitive_env(name) {
+                acc_add(mut acc, .Review, "overrides $name (code injection vector)")
+            } else if is_secret_var_name(name) {
+                seg.info.secret = true
+                acc_add(mut acc, .Review, "exports a secret-looking variable ($name)")
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_unset(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    for a in args {
+        if is_hist_env(a) {
+            acc_add(mut acc, .Review, "unsets $a (disables shell history)")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_set(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let has_op: bool = false
+    let has_safe_opt: bool = false
+    let has_plus_o: bool = false
+    let has_history: bool = false
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || (ab[0] != '-' && ab[0] != '+') { has_op = true }
+        if a == "history" { has_history = true }
+        if bytes_starts_with(ab, "+o") || a == "+o history" { has_plus_o = true }
+        if bytes_starts_with(ab, "-o") || bytes_starts_with(ab, "+o") { has_safe_opt = true }
+        match a {
+            "-e" | "-x" | "-u" | "-f" | "-n" | "-v" | "-b" | "-h" | "-m" | "-C" | "-B" | "-T" | "-P" | "-a" | "-E" | "-H" | "-I" => has_safe_opt = true,
+            _ => (),
+        }
+    }
+    if args.len() == 0 || (!has_op && !has_safe_opt) {
+        seg.info.secret = true
+        return (.Review, ["prints shell variables (may expose secrets)"])
+    }
+    if has_history && has_plus_o {
+        return (.Review, ["disables shell history (set +o history)"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_shopt(args: [str]) -> (Verdict, Vec<str>) {
+    if slice_contains_str(args, "history") && (slice_contains_str(args, "-u") || has_short_flag(args, 'u')) {
+        return (.Review, ["disables shell history (shopt -u history)"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_history(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    if has_short_flag(args, 'c') || slice_contains_str(args, "-c") {
+        return (.Review, ["clears shell history"])
+    }
+    if has_short_flag(args, 'd') || slice_contains_str(args, "-d") {
+        return (.Review, ["deletes shell history entries"])
+    }
+    seg.info.secret = true
+    (.Review, ["reads shell history (may contain secrets)"])
+}
+
+priv fn rule_declare(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    if has_short_flag(args, 'p') || operands(args, []).len() == 0 {
+        seg.info.secret = true
+        return (.Review, ["prints shell variables (may expose secrets)"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn has_secret_var_ref(text: str) -> bool {
+    // \$(?:\{)?[A-Z_]*(?:PASS(?:WORD)?|PWD|SECRET|TOKEN|API_?KEY|ACCESS_?TOKEN|PRIVATE_?KEY|AUTH|CRED(?:ENTIAL)?S?|SESSION_?KEY|OTP) (re.I)
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let pos: u64 = 0
+    while bytes_find_byte_from(b, '$', pos) is .Some(idx) {
+        let k: u64 = idx + 1
+        if k < n && b[k] == '{' { k += 1 }
+        let start: u64 = k
+        while k < n && (is_ascii_alpha(b[k]) || b[k] == '_') { k += 1 }
+        if k > start {
+            let vname = b[start..k]
+            if bytes_contains_ci(vname, "pass") || bytes_contains_ci(vname, "pwd") || bytes_contains_ci(vname, "secret") || bytes_contains_ci(vname, "token") || bytes_contains_ci(vname, "api_key") || bytes_contains_ci(vname, "apikey") || bytes_contains_ci(vname, "access_token") || bytes_contains_ci(vname, "accesstoken") || bytes_contains_ci(vname, "private_key") || bytes_contains_ci(vname, "privatekey") || bytes_contains_ci(vname, "auth") || bytes_contains_ci(vname, "cred") || bytes_contains_ci(vname, "session_key") || bytes_contains_ci(vname, "sessionkey") || bytes_contains_ci(vname, "otp") {
+                return true
+            }
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn rule_echo(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    if has_secret_var_ref(join_slice(args, " ")) {
+        seg.info.secret = true
+        return (.Review, ["prints a secret-looking variable"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_printenv(mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.secret = true
+    (.Review, ["prints the environment (may expose secrets)"])
+}
+
+priv fn rule_kill(args: [str]) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let sig = to_upper_ascii(opt_value(args, ["-s", "--signal"]) ?? "")
+    let joined = join_slice(args, " ")
+    let jb: [u8] = joined
+    let force: bool = slice_contains_str(args, "-9") || bytes_contains_str(sig, "KILL") || bytes_contains_str(jb, "-9") || bytes_contains_str(jb, "-KILL") || bytes_contains_str(jb, "-SIGKILL")
+    let numeric: Vec<str> = []
+    for a in args {
+        if is_signed_int(a) { numeric.push(a.clone()) }
+    }
+    let start: u64 = if numeric.len() > 0 {
+        let n0b: [u8] = numeric[0]
+        if n0b[0] == '-' { 1 } else { 0 }
+    } else { 0 }
+    for i in start..numeric.len() {
+        let t = numeric[i]
+        let tb: [u8] = t
+        let stripped: str = if tb[0] == '-' { slice_str(t, 1, tb.len()) } else { t.clone() }
+        if stripped == "1" || stripped == "0" {
+            acc_add(mut acc, .Risky, "kills init/all processes (kill $t)")
+        } else if tb[0] == '-' {
+            acc_add(mut acc, .Risky, "kills an entire process group")
+        } else if force {
+            acc_add(mut acc, .Review, "sends SIGKILL")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_pkill(args: [str]) -> (Verdict, Vec<str>) {
+    if args.len() > 0 {
+        let all_info: bool = true
+        for a in args {
+            match a {
+                "-l" | "--list" | "-V" | "--version" | "-h" | "--help" => (),
+                _ => { all_info = false; break },
+            }
+        }
+        if all_info { return (.NotFlagged, []) }
+    }
+    (.Review, ["kills processes by name/pattern"])
+}
+
+priv fn rule_systemctl(args: [str]) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["-H", "--host", "-M", "--machine", "-t", "--type", "--state", "-p", "--property", "--job-mode", "--kill-who", "-s", "--signal", "--root", "--runtime", "--lines", "-n", "--output", "-o", "-E", "--setenv", "-u", "--unit", "--slice", "--description", "--service-type", "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-calendar", "--on-clock", "--timer-property", "--node", "--working-directory", "-P", "--priority", "--nice", "--cpu-affinity", "--ioschedulingclass", "--firmware"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    match sub {
+        "poweroff" | "reboot" | "halt" | "kexec" | "soft-reboot" | "reboot-immediately" | "exit" | "crash" | "freeze" | "hibernate" => (.Risky, ["systemctl $sub changes the machine's power state"]),
+        "suspend" | "hybrid-sleep" | "suspend-then-hibernate" | "sleep" => (.Review, ["systemctl $sub suspends the machine"]),
+        "rescue" | "emergency" | "isolate" | "switch-root" | "default" | "daemon-reexec" | "daemon-reload" => (.Review, ["systemctl $sub switches system state"]),
+        "enable" | "disable" | "mask" | "unmask" | "preset" | "revert" | "set-default" | "edit" | "link" | "reenable" | "set-property" | "bind" | "mount-image" | "unmount-image" | "clean" | "stop" | "restart" | "try-restart" | "reload-or-restart" | "reload" | "try-reload-or-restart" | "kill" | "thaw" | "start" | "import-runtime" | "repart" | "sysext" | "service-execs" | "log-level" | "log-target" | "--user" => (.Review, ["systemctl $sub changes service state"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_loginctl(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "poweroff" | "reboot" | "halt" | "reboot-immediately" | "exit" => (.Risky, ["loginctl $sub changes the machine's power state"]),
+        "suspend" | "hibernate" | "hybrid-sleep" | "suspend-then-hibernate" | "kill" | "terminate" | "terminate-user" | "lock-sessions" | "unlock-sessions" | "flush-devices" | "set-reboot-parameter" | "set-reboot-to-firmware-setup" | "set-reboot-to-boot-loader-menu" | "set-reboot-to-boot-loader-entry" | "set-linger" | "enable-linger" | "disable-linger" | "attach" | "set-user-linger" => (.Review, ["loginctl $sub"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_crontab(args: [str]) -> (Verdict, Vec<str>) {
+    let (ops, _) = split_opts(args, ["-u", "--user", "-c", "--cron-dir"])
+    if slice_contains_str(args, "-r") || slice_contains_str(args, "--remove") {
+        return (.Review, ["removes all cron jobs (crontab -r)"])
+    }
+    if ops.len() > 0 {
+        return (.Review, ["installs a cron job from a file (persistence)"])
+    }
+    if slice_contains_str(args, "-e") || slice_contains_str(args, "--edit") || args.len() == 0 {
+        return (.Review, ["edits cron jobs (persistence)"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_tar(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let f = opt_value(args, ["-f", "--file"])
+    let creating: bool = has_opt_list(args, ["c", "--create", "r", "--append", "u", "--update", "A", "--catenate", "--concatenate"])
+    let extracting: bool = has_opt_list(args, ["x", "--extract", "--get"])
+    if f is .Some(fv) {
+        if creating {
+            let (sv, why) = write_target_sev(fv)
+            acc_add(mut acc, sv, why)
+        } else if is_block_device(fv) {
+            acc_add(mut acc, .Review, "reads raw block device $fv")
+        } else if is_sensitive(fv) {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "reads sensitive archive $fv")
+        }
+    }
+    if extracting {
+        if opt_value(args, ["-C", "--directory"]) is .Some(d) {
+            let (sv, why) = dest_dir_sev(d)
+            acc_add(mut acc, sv, why)
+        }
+        if has_opt_list(args, ["P", "--absolute-names", "--keep-directory-symlink", "--overwrite"]) {
+            acc_add(mut acc, .Review, "extracts with absolute paths/overwrite (can overwrite system files)")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_unzip(args: [str]) -> (Verdict, Vec<str>) {
+    if opt_value(args, ["-d", "--destination"]) is .Some(d) {
+        let (sv, why) = dest_dir_sev(d)
+        return if why.len() > 0 { (sv, [why]) } else { (sv, []) }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_7z(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "7z" && args.len() > 0 && args[0] == "d" {
+        return (.Review, ["removes entries from an archive"])
+    }
+    let acc = new_acc()
+    let sub: str = if args.len() > 0 { args[0].clone() } else { "" }
+    if sub == "x" || sub == "e" || sub == "a" || sub == "u" {
+        for i in 1..args.len() {
+            let a = args[i]
+            let ab: [u8] = a
+            if ab.len() > 2 && ab[0] == '-' && ab[1] == 'o' {
+                let (sv, why) = dest_dir_sev(slice_str(a, 2, ab.len()))
+                acc_add(mut acc, sv, why)
+            }
+        }
+        if sub == "a" || sub == "u" {
+            let ops = operands(args[1..args.len()], ["-p", "-m", "-s", "-v", "-w", "-t", "-x", "-i", "-ai", "-ax", "-an", "-ao", "-si", "-so", "-spd", "-spf", "-slp", "-bb", "-bb1", "-bb2", "-bb3", "-bso", "-bse", "-bsp", "-scs", "-scrc", "-scc", "-sdel", "-stx", "-stm", "-stc", "-sta", "-slm", "-slt", "-snh", "-snl", "-sni", "-snr", "-snt", "-sns", "-stl", "-u", "-up", "-r", "-y", "-pd"])
+            if ops.len() > 0 {
+                let (sv, why) = write_target_sev(ops[0])
+                acc_add(mut acc, sv, why)
+            }
+        }
+    }
+    if sub == "d" && args.len() > 1 {
+        let (sv, why) = delete_path_sev(args[1], true)
+        acc_add(mut acc, sv, why)
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_sed(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let inplace: bool = has_opt_list(args, ["i", "--in-place", "--follow-symlinks"])
+    let scripts: Vec<str> = []
+    let files: Vec<str> = []
+    let explicit: bool = false
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if (a == "-e" || a == "--expression") && i + 1 < n {
+            scripts.push(args[i + 1].clone())
+            explicit = true
+            i += 2
+            continue
+        }
+        let ab: [u8] = a
+        if ab.len() > 2 && ab[0] == '-' && ab[1] == 'e' {
+            scripts.push(slice_str(a, 2, ab.len()))
+            explicit = true
+            i += 1
+            continue
+        }
+        if (a == "-f" || a == "--file") && i + 1 < n {
+            seg.info.executes = true
+            if is_temp(args[i + 1]) { acc_add(mut acc, .Review, "sed script from a world-writable directory") }
+            explicit = true
+            i += 2
+            continue
+        }
+        if a == "-i" && i + 1 < n {
+            let nxt = args[i + 1]
+            if nxt == ".bak" || nxt == ".orig" || nxt == ".backup" || nxt == "~" {
+                i += 2
+                continue
+            }
+        }
+        if ab.len() > 0 && ab[0] == '-' {
+            i += 1
+            continue
+        }
+        if !explicit {
+            scripts.push(a.clone())
+            explicit = true
+        } else {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+    for f in files {
+        if inplace {
+            let (sv, why) = write_target_sev(f)
+            acc_add(mut acc, sv, why)
+        } else if is_sensitive(f) {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "reads sensitive file $f")
+        } else if is_block_device(f) {
+            acc_add(mut acc, .Review, "reads raw block device $f")
+        }
+    }
+    for sc in scripts {
+        let sb: [u8] = sc
+        let sn: u64 = sb.len()
+        // Scan s<delim>...<delim>...<delim><flags>
+        let pos: u64 = 0
+        while pos + 3 < sn {
+            if sb[pos] == 's' && !is_word_byte(sb[pos + 1]) && !is_ascii_space(sb[pos + 1]) {
+                let delim: u8 = sb[pos + 1]
+                if bytes_find_byte_from(sb, delim, pos + 2) is .Some(d2) {
+                    if bytes_find_byte_from(sb, delim, d2 + 1) is .Some(d3) {
+                        let k: u64 = d3 + 1
+                        while k < sn && is_ascii_alpha(sb[k]) {
+                            if sb[k] == 'e' { acc_add(mut acc, .Review, "sed executes the replacement as a shell command") }
+                            if sb[k] == 'w' { acc_add(mut acc, .Review, "sed writes matches to a file") }
+                            k += 1
+                        }
+                        pos = k
+                        continue
+                    }
+                }
+            }
+            pos += 1
+        }
+        // \bw\s+['"]?(\S+)
+        if find_word_cs_from(sb, "w", 0) is .Some(wi) {
+            let after: u64 = skip_ws(sb, wi + 1)
+            if after > wi + 1 && after < sn {
+                let st: u64 = after
+                if sb[st] == '\'' || sb[st] == '"' { st += 1 }
+                let en: u64 = st
+                while en < sn && !is_ascii_space(sb[en]) { en += 1 }
+                if en > st {
+                    let (sv, why) = write_target_sev(slice_str(sc, st, en))
+                    if why.len() > 0 { acc_add(mut acc, sv, "sed w command: $why") }
+                }
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_awk(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let progfile = opt_value(args, ["-f", "--file"])
+    let ops = operands(args, ["-f", "--file", "-v", "--assign", "-F", "--field-separator", "-m", "-l", "--include", "-i", "-e", "--exec"])
+    if progfile is .Some(pf) {
+        seg.info.executes = true
+        if is_temp(pf) { acc_add(mut acc, .Review, "awk program from a world-writable directory") }
+    } else {
+        let prog: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+        let pb: [u8] = prog
+        // \bsystem\s*\(\s*(?:"([^"]*)"|'([^']*)')
+        if find_word_cs_from(pb, "system", 0) is .Some(si) {
+            let k: u64 = skip_ws(pb, si + 6)
+            if k < pb.len() && pb[k] == '(' {
+                let k2: u64 = skip_ws(pb, k + 1)
+                if k2 < pb.len() && (pb[k2] == '"' || pb[k2] == '\'') {
+                    let q: u8 = pb[k2]
+                    if bytes_find_byte_from(pb, q, k2 + 1) is .Some(qend) {
+                        acc_add(mut acc, .Review, "awk program runs a shell command")
+                        let inner = slice_str(prog, k2 + 1, qend)
+                        let r = analyze(inner, depth + 1, mut ctx)
+                        absorb_into(mut seg, mut extras, move r, "awk system(): ")
+                    }
+                }
+            }
+        }
+        if bytes_contains_str(pb, "@load \"inplace") || bytes_contains_str(pb, "/bin/sh\"") || bytes_contains_str(pb, "/bin/bash\"") || bytes_contains_str(pb, "/bin/zsh\"") || (bytes_contains_str(pb, "getline") && bytes_contains_str(pb, "|")) {
+            acc_add(mut acc, .Review, "awk program pipes into a shell / writes files in place")
+        } else if bytes_find_byte_from(pb, '|', 0) is .Some(pi) {
+            let k: u64 = skip_ws(pb, pi + 1)
+            if k < pb.len() && pb[k] == '"' {
+                if bytes_find_byte_from(pb, '"', k + 1) is .Some(qe) {
+                    let cmd_in = pb[(k + 1)..qe]
+                    if bytes_ends_with(cmd_in, "sh") {
+                        acc_add(mut acc, .Review, "awk program pipes into a shell / writes files in place")
+                    }
+                }
+            }
+        }
+        if is_sensitive(prog) {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "awk program references sensitive files")
+        }
+    }
+    if ops.len() > 1 {
+        for i in 1..ops.len() {
+            let a = ops[i]
+            if is_sensitive(a) {
+                seg.info.secret = true
+                acc_add(mut acc, .Review, "reads sensitive file $a")
+            } else if is_block_device(a) {
+                acc_add(mut acc, .Review, "reads raw block device $a")
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_decoder(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let always_dec: bool = match cmd {
+        "gunzip" | "zcat" | "bzcat" | "bunzip2" | "unxz" | "xzcat" | "unzstd" | "zstdcat" | "lz4cat" | "uudecode" | "unlz4" | "uncompress" | "lzcat" => true,
+        _ => false,
+    }
+    if always_dec {
+        seg.info.decoder = true
+    } else if cmd == "base64" {
+        let fb = flag_chars(args)
+        seg.info.decoder = flag_bits_has(fb, 'd') || flag_bits_has(fb, 'D') || slice_contains_str(args, "--decode")
+    } else if cmd == "xxd" {
+        seg.info.decoder = has_short_flag(args, 'r')
+    } else if cmd == "hexdump" {
+        seg.info.decoder = has_short_flag(args, 'R')
+    } else if cmd == "basenc" {
+        seg.info.decoder = slice_contains_str(args, "--decode") || has_short_flag(args, 'd')
+    } else if cmd == "gzip" || cmd == "bzip2" || cmd == "xz" || cmd == "zstd" || cmd == "lz4" || cmd == "lzop" || cmd == "lzma" || cmd == "base32" || cmd == "ascii85" || cmd == "unlzma" {
+        seg.info.decoder = has_short_flag(args, 'd')
+    } else if cmd == "openssl" || cmd == "gpg" || cmd == "gpg2" || cmd == "age" || cmd == "sops" {
+        for a in args {
+            if a == "-d" || a == "--decrypt" || a == "-D" || a == "--decode" {
+                seg.info.decoder = true
+            }
+        }
+        if cmd == "openssl" && slice_contains_str(args, "s_client") { seg.info.network = true }
+        if cmd == "openssl" && slice_contains_str(args, "s_server") { acc_add(mut acc, .Review, "opens a TLS server") }
+        if cmd == "gpg" || cmd == "gpg2" {
+            for a in args {
+                if a == "--delete-keys" || a == "--delete-secret-keys" || a == "--delete-secret-and-public-keys" {
+                    acc_add(mut acc, .Review, "deletes GPG keys")
+                }
+                let ab: [u8] = a
+                if bytes_starts_with(ab, "--keyserver") { seg.info.network = true }
+            }
+        }
+    }
+    for a in args {
+        let ab: [u8] = a
+        if !(ab.len() > 0 && ab[0] == '-') && is_sensitive(a) {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "reads sensitive file $a")
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_misc_net(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    match cmd {
+        "ftp" | "tftp" | "lftp" | "ncftp" | "mail" | "mailx" | "sendmail" | "msmtp" | "mutt" | "neomutt" | "ssmtp" | "swaks" | "smbclient" | "nsupdate" | "rsh" | "rlogin" | "rcp" | "rdist" | "mosh" | "ssh-keyscan" => {
+            seg.info.upload = true
+        },
+        _ => (),
+    }
+    for a in args {
+        let ab: [u8] = a
+        if !(ab.len() > 0 && ab[0] == '-') && is_sensitive(a) {
+            seg.info.secret = true
+            return (.Review, ["sends sensitive file $a"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_http(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    for a in args {
+        let ab: [u8] = a
+        if !(ab.len() > 0 && ab[0] == '-') {
+            let u = to_upper_ascii(a)
+            if u == "POST" || u == "PUT" || u == "PATCH" || u == "DELETE" {
+                seg.info.upload = true
+            }
+        }
+    }
+    if has_opt_list(args, ["f", "F"]) || slice_contains_str(args, "--form") {
+        seg.info.upload = true
+    }
+    if has_short_flag(args, 'd') || slice_contains_str(args, "--download") {
+        seg.info.fetch = true
+        if opt_value(args, ["--output", "-o"]) is .Some(d) {
+            let (sv, why) = write_target_sev(d)
+            return if why.len() > 0 { (sv, [why]) } else { (sv, []) }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_aria2(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    seg.info.fetch = true
+    let acc = new_acc()
+    for a in args {
+        let ab: [u8] = a
+        if (bytes_starts_with(ab, "--http-passwd=") || bytes_starts_with(ab, "--ftp-password=") || bytes_starts_with(ab, "--all-proxy=") || bytes_starts_with(ab, "--http-proxy=") || bytes_starts_with(ab, "--https-proxy=")) && str_contains_byte(a, '@') {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "credentials in proxy/password options")
+        }
+    }
+    let short_tbl: [(u8, str); 2] = [('d', "write"), ('o', "write")]
+    let long_tbl: [(str, str); 8] = [
+        ("--dir", "write"), ("--out", "write"), ("--save-cookie", "write"),
+        ("--http-passwd", "secret"), ("--ftp-password", "secret"), ("--all-proxy", "secret"),
+        ("--http-proxy", "secret"), ("--https-proxy", "secret")
+    ]
+    for (k_opt, v) in scan_opts(args, short_tbl, long_tbl) {
+        if k_opt is .Some(k) {
+            if k == "write" {
+                let (sv, why) = write_target_sev(v)
+                acc_add(mut acc, sv, why)
+            } else if k == "secret" {
+                seg.info.secret = true
+                acc_add(mut acc, .Review, "password on the command line")
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_ytdlp(mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    seg.info.fetch = true
+    (.NotFlagged, [])
+}
+
+priv fn rule_lftp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let acc = new_acc()
+    if has_short_flag(args, 'u') || slice_contains_str(args, "--user") {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "FTP credentials on the command line")
+    }
+    let short_tbl: [(u8, str); 3] = [('u', "creds"), ('e', "cmds"), ('p', "v")]
+    let long_tbl: [(str, str); 3] = [("--user", "creds"), ("-e", "cmds"), ("--port", "v")]
+    for (k_opt, v) in scan_opts(args, short_tbl, long_tbl) {
+        if k_opt is .Some(k) {
+            if k == "cmds" {
+                let vb: [u8] = v
+                if has_word_cs(vb, "mirror") || has_word_cs(vb, "put") || has_word_cs(vb, "mput") || has_word_cs(vb, "reget") || has_word_cs(vb, "pget") || has_word_cs(vb, "rm") || has_word_cs(vb, "mrm") || has_word_cs(vb, "mv") || has_word_cs(vb, "rmdir") || has_word_cs(vb, "chmod") || has_word_cs(vb, "ln") {
+                    acc_add(mut acc, .Review, "lftp -e transfers/modifies remote files")
+                    if has_word_cs(vb, "put") || has_word_cs(vb, "mput") || (has_word_cs(vb, "mirror") && bytes_contains_str(vb, " -R")) {
+                        seg.info.upload = true
+                    }
+                }
+            }
+        }
+    }
+    for a in args {
+        let ab: [u8] = a
+        if !(ab.len() > 0 && ab[0] == '-') && is_sensitive(a) {
+            seg.info.secret = true
+            acc_add(mut acc, .Risky, "sends sensitive file $a")
+        }
+    }
+    acc_into_result(move acc)
+}

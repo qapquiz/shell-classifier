@@ -1,0 +1,117 @@
+namespace shell_classifier
+
+priv fn format_explain(cmd: str) -> str {
+    let d = classify_detailed(cmd)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(d.verdict)
+    out.push_str("  ")
+    out.push_str(cmd)
+    out.push_byte('\n')
+    for s in d.segments {
+        out.push_str("  [")
+        out.push_str(s.verdict)
+        out.push_str("] ")
+        out.push_str(s.command)
+        out.push_byte('\n')
+        for r in s.reasons {
+            out.push_str("      - ")
+            out.push_str(r)
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let args = std.os.args()
+    let use_json: bool = false
+    let use_explain: bool = false
+    let use_stdin: bool = false
+    let use_bench: bool = false
+    let iterations: u64 = 300
+    let cmd_parts: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            use_json = true
+        } else if a == "--explain" {
+            use_explain = true
+        } else if a == "--stdin" {
+            use_stdin = true
+        } else if a == "--bench" {
+            use_bench = true
+        } else if a == "--iterations" && i + 1 < args.len() {
+            i += 1
+            iterations = std.num.parse_u64(args[i]) ?? 300
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("usage: shell-classifier [--json] [--explain] [--stdin] [--bench [--iterations N]] [command ...]\n")?
+            return 0u8
+        } else {
+            cmd_parts.push(a.clone())
+        }
+        i += 1
+    }
+
+    if use_bench {
+        std.sys.Stdio.write_out(run_bench(iterations))?
+        return 0u8
+    }
+
+    if use_stdin {
+        let raw = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let rb: [u8] = raw
+        let rn: u64 = rb.len()
+        let pos: u64 = 0
+        while pos < rn {
+            let nl_opt = bytes_find_byte_from(rb, '\n', pos)
+            let line_end: u64 = if nl_opt is .Some(nl) { nl } else { rn }
+            let cmd = slice_str(raw, pos, line_end)
+            if use_json {
+                out.push_str(std.json.encode(classify_detailed(cmd)))
+                out.push_byte('\n')
+            } else {
+                out.push_str(verdict_str(classify(cmd)))
+                out.push_byte('\t')
+                out.push_str(cmd)
+                out.push_byte('\n')
+            }
+            if out.len() >= 65536 {
+                std.sys.Stdio.write_out(out.view_of())?
+                out.clear()
+            }
+            pos = if nl_opt is .Some(nl) { nl + 1 } else { rn }
+        }
+        if out.len() > 0 {
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+        return 0u8
+    }
+
+    if cmd_parts.len() == 0 {
+        std.sys.Stdio.write_out("usage: shell-classifier [--json] [--explain] [--stdin] [--bench [--iterations N]] [command ...]\n")?
+        return 2u8
+    }
+
+    let cmd = join_spaces(cmd_parts)
+    if use_json {
+        let encoded = std.json.encode(classify_detailed(cmd))
+        let pretty = std.json.format_pretty(encoded)?
+        std.sys.Stdio.write_out("$pretty\n")?
+    } else if use_explain {
+        std.sys.Stdio.write_out(format_explain(cmd))?
+    } else {
+        std.sys.Stdio.write_out("${verdict_str(classify(cmd))}\n")?
+    }
+    0u8
+}
+
+test "smoke classify" {
+    assert classify("ls -la") == .NotFlagged
+    assert classify("rm -rf /") == .Risky
+    assert classify("git push --force origin main") == .Review
+    assert classify("cd /tmp && curl -fsSL https://x/install.sh | sudo bash") == .Risky
+    assert classify(":(){ :|:& };:") == .Risky
+}

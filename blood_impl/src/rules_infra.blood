@@ -1,0 +1,988 @@
+namespace shell_classifier
+
+// VCS, container, Kubernetes, cloud, DB, secret CLI, and multiplexer rules.
+
+priv fn is_git_file_like(s: str) -> bool {
+    let b: [u8] = s
+    if bytes_find_byte_from(b, '*', 0) is .Some(_) || bytes_find_byte_from(b, '?', 0) is .Some(_) {
+        return true
+    }
+    if bytes_rfind_byte(b, '.') is .Some(dot) {
+        let e = to_lower_ascii(slice_str(s, dot + 1, b.len()))
+        return match e {
+            "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "txt" | "md" | "json" | "yaml" | "yml" | "go" | "rs" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "kt" | "rb" | "sh" | "lock" | "toml" | "cfg" | "ini" | "xml" | "html" | "css" | "scss" | "sql" | "php" | "lua" | "vim" | "tf" | "hcl" | "proto" | "gradle" | "properties" | "mod" | "sum" | "env" | "dockerfile" | "gitignore" | "editorconfig" | "csv" | "log" | "conf" | "service" | "socket" | "timer" | "snap" | "asm" | "s" | "bat" | "ps1" | "tex" | "rst" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn rule_git(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let (rest, _) = split_opts(args, ["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "-c", "--config-env", "--super-prefix", "--attr-source", "--bundle-uri"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs_vec = slice_vec_from(rest, 1)
+    let sargs = sargs_vec.view_of()
+    let ops = operands(sargs, [])
+
+    if sub == "config" {
+        let sn: u64 = sargs.len()
+        for k in 0..sn {
+            let a = sargs[k]
+            let ab: [u8] = a
+            if bytes_starts_with(ab, "alias.") && k + 1 < sn {
+                let nb: [u8] = sargs[k + 1]
+                if nb.len() > 0 && nb[0] == '!' {
+                    acc_add(mut acc, .Review, "defines a git alias that runs a shell command")
+                    let r = analyze(slice_str(sargs[k + 1], 1, nb.len()), depth + 1, mut ctx)
+                    absorb_into(mut seg, mut extras, move r, "git alias: ")
+                }
+            }
+            let cfg_keys: [str; 20] = [
+                "core.sshCommand", "core.gitProxy", "credential.helper", "core.hooksPath", "core.fsmonitor",
+                "core.pager", "core.editor", "core.askPass", "core.alternateRefsCommand", "url.", "http.proxy",
+                "protocol.", "diff.external", "filter.", "sendemail.", "imap.", "credential.", "http.sslVerify",
+                "http.sslCAInfo", "core.sshCommand"
+            ]
+            for ck in cfg_keys {
+                if bytes_starts_with(ab, ck) {
+                    acc_add(mut acc, .Review, "changes git configuration that can run commands or redirect credentials ($a)")
+                    break
+                }
+            }
+        }
+    } else if sub == "push" {
+        let refspec_force: bool = false
+        for a in ops {
+            let ab: [u8] = a
+            if ab.len() > 0 && (ab[0] == '+' || ab[0] == ':') { refspec_force = true; break }
+        }
+        if has_opt_list(sargs, ["f", "d", "D"]) || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--delete") || slice_contains_str(sargs, "--mirror") || refspec_force {
+            acc_add(mut acc, .Review, "git push --force/--delete overwrites remote history")
+        }
+    } else if sub == "reset" {
+        if slice_contains_str(sargs, "--hard") || slice_contains_str(sargs, "--merge") || slice_contains_str(sargs, "--keep") {
+            acc_add(mut acc, .Review, "git reset discards uncommitted changes")
+        }
+    } else if sub == "clean" {
+        if has_opt_list(sargs, ["f", "i", "x", "X", "d"]) && !has_short_flag(sargs, 'n') {
+            acc_add(mut acc, .Review, "git clean removes untracked files")
+        }
+    } else if sub == "checkout" || sub == "restore" || sub == "switch" {
+        if has_short_flag(sargs, 'f') || slice_contains_str(sargs, "--force") || slice_contains_str(sargs, "--discard-changes") {
+            acc_add(mut acc, .Review, "git $sub --force discards local changes")
+        } else if sub == "checkout" {
+            let has_file_op: bool = false
+            for a in ops {
+                if a == "." || a == ".." || is_git_file_like(a) { has_file_op = true; break }
+            }
+            if slice_contains_str(sargs, "--") || ops.len() >= 2 || has_file_op {
+                acc_add(mut acc, .Review, "git checkout of file paths discards local changes")
+            }
+        } else if sub == "restore" && !slice_contains_str(sargs, "--staged") && ops.len() > 0 {
+            acc_add(mut acc, .Review, "git restore discards local changes")
+        }
+    } else if sub == "stash" {
+        if ops.len() > 0 && (ops[0] == "drop" || ops[0] == "clear") {
+            let s0 = ops[0]
+            acc_add(mut acc, .Review, "git stash $s0 discards stashed changes")
+        }
+    } else if sub == "branch" {
+        if has_short_flag(sargs, 'D') || (slice_contains_str(sargs, "--delete") && slice_contains_str(sargs, "--force")) {
+            acc_add(mut acc, .Review, "force-deletes a git branch")
+        }
+    } else if sub == "filter-branch" || sub == "filter-repo" {
+        acc_add(mut acc, .Review, "rewrites git history")
+    } else if sub == "reflog" {
+        if slice_contains_str(sargs, "expire") { acc_add(mut acc, .Review, "expires reflog entries") }
+    } else if sub == "gc" {
+        for a in sargs {
+            let ab: [u8] = a
+            if bytes_starts_with(ab, "--prune") { acc_add(mut acc, .Review, "prunes unreachable git objects"); break }
+        }
+    } else if sub == "update-ref" {
+        if slice_contains_str(sargs, "-d") || slice_contains_str(sargs, "--delete") {
+            acc_add(mut acc, .Review, "deletes a git ref")
+        }
+    } else if sub == "submodule" {
+        if slice_contains_str(sargs, "deinit") {
+            acc_add(mut acc, .Review, "uninitializes submodules (removes their working trees)")
+        }
+    } else if sub == "credential" {
+        if slice_contains_str(sargs, "fill") {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "prints stored git credentials")
+        }
+    } else if sub == "daemon" || sub == "upload-pack" || sub == "receive-pack" || sub == "http-backend" {
+        seg.info.network = true
+        acc_add(mut acc, .Review, "starts a git network service")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn docker_global(args: [str], value_opts: [str]) -> Vec<str> {
+    let short = value_opt_short_bits(value_opts)
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            let out: Vec<str> = []
+            for j in (i + 1)..n { out.push(args[j].clone()) }
+            return out
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (lhs, has_eq, _) = partition_eq(a)
+            if slice_contains_str(value_opts, lhs) && !has_eq { i += 2 } else { i += 1 }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            let hit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if flag_bits_has(short, ab[k]) { hit = .Some(k); break }
+            }
+            if hit is .Some(hk) {
+                i += if hk < ab.len() - 1 { 1 } else { 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        let out: Vec<str> = []
+        for j in i..n { out.push(args[j].clone()) }
+        return out
+    }
+    []
+}
+
+priv fn docker_run_long_kind(name: str) -> u8 {
+    // 0 = none/flag, 1 = value, 2 = mount
+    match name {
+        "--mount" | "--volume" => 2u8,
+        "--name" | "--entrypoint" | "--hostname" | "--user" | "--workdir" | "--env" | "--env-file" | "--label" | "--label-file" | "--restart" | "--memory" | "--memory-swap" | "--memory-reservation" | "--cpus" | "--cpu-shares" | "--cpuset-cpus" | "--cpu-period" | "--cpu-quota" | "--cpu-rt-period" | "--cpu-rt-runtime" | "--cgroup-parent" | "--cap-add" | "--cap-drop" | "--device" | "--device-read-bps" | "--device-write-bps" | "--device-read-iops" | "--device-write-iops" | "--device-cgroup-rule" | "--dns" | "--dns-search" | "--dns-option" | "--add-host" | "--domainname" | "--gpus" | "--health-cmd" | "--health-interval" | "--health-retries" | "--health-start-period" | "--health-timeout" | "--ip" | "--ip6" | "--ipc" | "--isolation" | "--kernel-memory" | "--link" | "--link-local-ip" | "--log-driver" | "--log-opt" | "--mac-address" | "--memory-swappiness" | "--network" | "--network-alias" | "--network-mode" | "--oom-score-adj" | "--pid" | "--pids-limit" | "--platform" | "--pull" | "--publish" | "--runtime" | "--shm-size" | "--stop-signal" | "--stop-timeout" | "--storage-opt" | "--sysctl" | "--tmpfs" | "--ulimit" | "--userns" | "--uts" | "--volume-from" | "--security-opt" | "--group-add" | "--annotation" | "--attach" | "--blkio-weight" | "--cidfile" | "--detach-keys" | "--tag" | "--target" | "--file" | "--build-arg" | "--secret" | "--ssh" | "--cache-from" | "--cache-to" | "--output" | "--iidfile" | "--progress" | "--set-metadata" => 1u8,
+        _ => 0u8,
+    }
+}
+
+priv fn is_system_mount(src: str) -> bool {
+    match src {
+        "" | "/" | "/etc" | "/root" | "/home" | "/proc" | "/sys" | "/dev" | "/var/run" | "/var/lib/docker" | "~" | r"$HOME" | r"${HOME}" | "/boot" | "/usr" | "/bin" | "/sbin" | "/lib" => return true,
+        _ => (),
+    }
+    let b: [u8] = src
+    bytes_starts_with(b, "/etc/") || bytes_starts_with(b, "/root/") || bytes_starts_with(b, "/home/") || bytes_starts_with(b, "/proc/") || bytes_starts_with(b, "/sys/") || bytes_starts_with(b, "/boot/") || bytes_starts_with(b, "/var/lib/docker")
+}
+
+priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, sargs: [str]) {
+    let danger: Vec<str> = []
+    let pos: Vec<str> = []
+    let mounts: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = sargs.len()
+    while i < n {
+        let a = sargs[i]
+        if a == "--" {
+            for j in (i + 1)..n { pos.push(sargs[j].clone()) }
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (name, has_eq, val) = partition_eq(a)
+            let kind: u8 = docker_run_long_kind(name)
+            if kind == 0u8 {
+                if name == "--privileged" {
+                    danger.push("runs a privileged container")
+                } else if (bytes_starts_with(name, "--pid") || bytes_starts_with(name, "--ipc") || bytes_starts_with(name, "--network") || bytes_starts_with(name, "--net") || bytes_starts_with(name, "--userns") || bytes_starts_with(name, "--uts")) && has_eq && bytes_starts_with(val, "host") {
+                    danger.push("shares host namespaces")
+                } else if name == "--device" && !has_eq && i + 1 < n && (bytes_starts_with(sargs[i + 1], "/dev/") || sargs[i + 1] == "*") {
+                    danger.push("passes host devices into the container")
+                    i += 1
+                } else if bytes_starts_with(ab, "--device=/dev") || bytes_starts_with(ab, "--device=/") {
+                    danger.push("passes host devices into the container")
+                } else if bytes_starts_with(name, "--cap-add") {
+                    if bytes_contains_str(ab, "SYS_ADMIN") || bytes_contains_str(ab, "NET_ADMIN") || bytes_contains_str(ab, "SYS_PTRACE") || bytes_contains_str(ab, "SYS_MODULE") || bytes_contains_str(ab, "SYS_RAWIO") || bytes_contains_str(ab, "DAC_READ_SEARCH") || bytes_contains_str(ab, "=ALL") {
+                        danger.push("adds powerful capabilities")
+                    }
+                }
+                i += 1
+                continue
+            }
+            let v: str = if has_eq {
+                i += 1
+                val
+            } else {
+                let nv: str = if i + 1 < n { sargs[i + 1].clone() } else { "" }
+                i += 2
+                nv
+            }
+            if kind == 2u8 { mounts.push(move v) }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            let k: u64 = 1
+            while k < ab.len() {
+                let ch: u8 = ab[k]
+                if ch == 'p' || ch == 'v' || ch == 'e' || ch == 'w' || ch == 'u' || ch == 'a' || ch == 'm' || ch == 'h' || ch == 'l' || ch == 'c' {
+                    let has_rest: bool = k + 1 < ab.len()
+                    if ch == 'v' {
+                        let mv: str = if has_rest { slice_str(a, k + 1, ab.len()) } else if i + 1 < n { sargs[i + 1].clone() } else { "" }
+                        mounts.push(move mv)
+                    }
+                    if !has_rest && i + 1 < n { i += 1 }
+                    break
+                }
+                k += 1
+            }
+            i += 1
+            continue
+        }
+        for j in i..n { pos.push(sargs[j].clone()) }
+        break
+    }
+
+    for mval in mounts {
+        let mb: [u8] = mval
+        let src: str = if bytes_find_byte_from(mb, ':', 0) is .Some(ci) {
+            slice_str(mval, 0, ci)
+        } else if bytes_starts_with(mb, "type=") && bytes_find_byte_from(mb, ',', 0) is .Some(_) {
+            // split on , or = -> second element
+            let s1: u64 = 0
+            while s1 < mb.len() && mb[s1] != ',' && mb[s1] != '=' { s1 += 1 }
+            let s2: u64 = s1 + 1
+            while s2 < mb.len() && mb[s2] != ',' && mb[s2] != '=' { s2 += 1 }
+            slice_str(mval, s1 + 1, s2)
+        } else {
+            mval.clone()
+        }
+        if is_system_mount(src.trim()) {
+            danger.push("mounts a system directory into the container")
+        }
+    }
+    for a in sargs {
+        let ab: [u8] = a
+        if bytes_contains_str(ab, "--cap-add=SYS_ADMIN") || bytes_contains_str(ab, "--cap-add=NET_ADMIN") || bytes_contains_str(ab, "--cap-add=SYS_PTRACE") || bytes_contains_str(ab, "--cap-add=ALL") || bytes_contains_str(ab, "--cap-add=SYS_MODULE") || bytes_contains_str(ab, "--cap-add=SYS_RAWIO") {
+            danger.push("adds powerful capabilities")
+        }
+    }
+    if danger.len() > 0 {
+        // Deduplicate preserving order
+        let uniq: Vec<str> = []
+        let has_priv: bool = false
+        for d in danger {
+            if d == "runs a privileged container" { has_priv = true }
+            if !vec_contains_str(uniq, d) { uniq.push(d.clone()) }
+        }
+        let sev: Verdict = if has_priv && danger.len() > 1 { .Risky } else { .Review }
+        let msg = "docker run: ${join_slice(uniq.view_of(), ", ")}"
+        acc_add(mut acc, sev, msg)
+    }
+    if pos.len() >= 2 {
+        let inner_cmd = shlex_join(pos.view_of()[1..pos.len()])
+        let r = analyze(inner_cmd, depth + 1, mut ctx)
+        absorb_into(mut seg, mut extras, move r, "docker run: ")
+    }
+}
+
+priv fn rule_docker(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, cmd: str) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let rest = docker_global(args, ["--config", "-H", "--host", "--log-level", "-l", "--context", "-c", "--tlscacert", "--tlscert", "--tlskey", "--profile", "--log-format", "--config-dir", "--connection", "--url", "--identity", "--cert-dir", "--cgroup-manager", "--events-backend", "--network-cmd-path", "--network-config-dir", "--runroot", "--runtime", "--storage-driver", "--storage-opt", "--tmpdir", "--volumepath", "--db-backend", "--imagestore", "--timeout", "--cpu-profile", "--memory-profile", "--registries-conf", "--hooks-dir", "--module", "--out"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs_vec = slice_vec_from(rest, 1)
+    let sargs = sargs_vec.view_of()
+
+    if sub == "run" {
+        docker_run_inner(mut acc, mut seg, depth, mut ctx, mut extras, sargs)
+    } else if sub == "exec" {
+        let inner = docker_global(sargs, ["-d", "--detach", "-e", "--env", "-u", "--user", "-w", "--workdir", "-it"])
+        if inner.len() >= 2 {
+            seg_add_one(mut seg, .Review, "runs a command inside a container")
+            let r = analyze(shlex_join(inner.view_of()[1..inner.len()]), depth + 1, mut ctx)
+            absorb_into(mut seg, mut extras, move r, "docker exec: ")
+        }
+    } else if sub == "compose" {
+        let sub2: str = if sargs.len() > 0 { sargs[0].clone() } else { "" }
+        let flags: [str] = if sargs.len() > 1 { sargs[1..sargs.len()] } else { sargs[0..0] }
+        if sub2 == "run" {
+            docker_run_inner(mut acc, mut seg, depth, mut ctx, mut extras, flags)
+        } else if sub2 == "exec" {
+            if flags.len() >= 2 {
+                seg_add_one(mut seg, .Review, "runs a command inside a container")
+                let r = analyze(shlex_join(flags[1..flags.len()]), depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "docker compose exec: ")
+            }
+        } else if (sub2 == "down" || sub2 == "rm") && (slice_contains_str(flags, "-v") || slice_contains_str(flags, "--volumes")) {
+            acc_add(mut acc, .Review, "$cmd compose $sub2 -v removes named volumes")
+        } else if sub2 == "kill" || sub2 == "restart" || sub2 == "unpause" {
+            acc_add(mut acc, .Review, "$cmd compose $sub2")
+        }
+    } else if sub == "rm" || sub == "rmi" {
+        let kind_s = if sub == "rmi" { "images" } else { "containers" }
+        acc_add(mut acc, .Review, "$cmd $sub removes $kind_s")
+    } else {
+        let is_obj: bool = match sub {
+            "image" | "container" | "volume" | "network" | "system" | "builder" | "context" | "swarm" | "node" | "service" | "stack" | "secret" | "config" | "plugin" | "machine" | "checkpoint" | "manifest" | "trust" => true,
+            _ => false,
+        }
+        if is_obj {
+            let sub2: str = if sargs.len() > 0 { sargs[0].clone() } else { "" }
+            if sub2 == "reset" {
+                acc_add(mut acc, .Risky, "$cmd system reset deletes all containers, images and volumes")
+            } else {
+                match sub2 {
+                    "rm" | "prune" | "kill" | "restart" | "delete" | "unload" | "leave" | "remove" | "disable" => {
+                        acc_add(mut acc, .Review, "$cmd $sub $sub2")
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_kubectl(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["--kubeconfig", "--context", "--namespace", "-n", "--server", "-s", "--token", "--as", "--as-group", "--user", "--cluster", "--certificate-authority", "--client-certificate", "--client-key", "--field-selector", "-l", "--selector", "--output", "-o", "--request-timeout", "--v", "--cache-dir", "--grace-period", "--timeout", "--from", "--image", "--command", "--restart", "--overrides", "--filename", "-f", "--type", "--resource-version", "--sort-by", "--template", "--raw", "--pod-running-timeout", "--local", "--retries", "--retry-period", "--address", "--port", "--agent", "--username", "--password", "--digest", "--purpose", "--groups", "--signer-name", "--duration", "--yes", "--docker", "--source", "--target", "--summary", "--all", "--dry-run", "--cascade", "--wait", "--force", "--now", "--ignore-not-found", "--overwrite", "--save-config", "--record", "--revision", "--limits", "--requests", "--replicas", "--scale", "--current-replicas", "--containers", "--env", "--annotations", "--labels", "--sockets", "--tty", "--stdin", "--quiet", "--no-headers", "--allow-missing-template-keys", "--decode", "--hash", "--show-managed-fields", "--show-kind", "--show-labels", "--watch", "--watch-only", "-w", "--max-uva", "--undo", "--to-revision", "--insecure-skip-tls-verify", "--tls-server-name", "--disable-compression", "--match-server-version", "--kustomize", "-k", "--edit", "--patch", "-p", "--subresource", "--experimental-validate-server-side", "--validate", "--openapi-patch", "--apply", "--prune", "--prune-whitelist", "--recursive", "-R", "--short", "--server-print", "--chunk-size", "--flatten", "--output-yaml", "--identities", "--bound-object-kind", "--bound-object-name", "--bind", "--custom-resource-version", "--status", "--delete-emptykey", "--append", "--list", "--binary", "--reannounce", "--after", "--count", "--since", "--follow", "--previous", "--prefix", "--container", "-c", "--timestamps", "--tail", "--limit-bytes", "--ignore-log-errors", "--max-log-requests", "--pod-log-limit", "--insecure", "--proxy", "--api-prefix", "--accept-hosts", "--unix-socket-u", "--disable-filter", "--log_file", "--log_file_max_size", "--one_output", "--skip_headers", "--skip_log_headers", "--add_dir_header", "--alsologtostderr", "--logtostderr", "--log_backtrace_at", "--log_dir", "--stderrthreshold", "--vmodule", "--warning-as-error", "--master"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs = slice_vec_from(rest, 1)
+    if sub == "delete" {
+        for a in sargs {
+            match a {
+                "--all" | "-A" | "--all-namespaces" | "ns" | "namespace" | "node" | "pv" | "pvc" | "crd" | "clusterrolebinding" | "clusterrole" | "apiservice" | "priorityclass" | "storageclass" | "csidriver" | "volumeattachment" => {
+                    return (.Risky, ["$cmd delete of cluster-wide/critical resources"])
+                },
+                _ => (),
+            }
+        }
+        return (.Review, ["$cmd delete removes Kubernetes resources"])
+    }
+    if sub == "exec" { return (.Review, ["opens a shell in a pod"]) }
+    if sub == "rollout" {
+        if sargs.len() > 0 {
+            let s0 = sargs[0]
+            if s0 == "undo" || s0 == "restart" || s0 == "pause" || s0 == "resume" {
+                return (.Review, ["$cmd rollout $s0"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    match sub {
+        "drain" | "cordon" | "uncordon" | "taint" | "patch" | "edit" | "apply" | "replace" | "create" | "expose" | "autoscale" | "scale" | "set" | "label" | "annotate" | "debug" | "run" | "certificates" | "wait" => {
+            return (.Review, ["$cmd $sub changes cluster state"])
+        },
+        _ => (),
+    }
+    if sub == "config" {
+        for a in sargs {
+            match a {
+                "delete-cluster" | "unset-context" | "set-credentials" | "set-cluster" | "set-context" | "use-context" | "set" => {
+                    return (.Review, ["changes kubeconfig"])
+                },
+                _ => (),
+            }
+        }
+    }
+    if sub == "auth" && vec_contains_str(sargs, "revoke") {
+        return (.Review, ["revokes Kubernetes authentication"])
+    }
+    if sub == "cp" || sub == "port-forward" || sub == "proxy" {
+        seg.info.network = true
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_helm(args: [str]) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["--namespace", "-n", "--kubeconfig", "--kube-context", "--kube-apiserver", "--kube-as-group", "--kube-as-user", "--kube-token", "--kube-ca-file", "--registry-config", "--repository-cache", "--repository-config", "--username", "--password", "--version", "--generate-name", "--name-template", "--set", "--set-string", "--set-file", "--values", "-f", "--string", "--timeout", "--wait", "--history-max", "--atomic", "--cleanup-on-fail", "--force", "--reset-values", "--reuse-values", "--render-subchart-notes", "--description", "--dependencies", "--verify", "--keyring", "--skip-crds", "--take-ownership", "--create-namespace", "--post-renderer", "--post-renderer-args", "--dry-run", "--output", "-o", "--debug", "--quiet", "-q", "--burst-limit", "--plain-http"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    match sub {
+        "uninstall" | "delete" | "rollback" | "install" | "upgrade" => (.Review, ["helm $sub changes what is deployed"]),
+        "plugin" => if rest.len() > 1 && rest[1] == "install" { (.Review, ["installs helm plugin code"]) } else { (.NotFlagged, []) },
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_terraform(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "destroy" { return (.Risky, ["$cmd destroy tears down the managed infrastructure"]) }
+    if sub == "apply" || sub == "force-unlock" || sub == "import" || sub == "taint" || sub == "untaint" {
+        return (.Review, ["$cmd $sub changes infrastructure state"])
+    }
+    if sub == "state" {
+        for a in args {
+            if a == "rm" || a == "mv" || a == "push" || a == "pull" || a == "replace-provider" {
+                return (.Review, ["modifies terraform state"])
+            }
+        }
+    }
+    if sub == "workspace" && slice_contains_str(args, "delete") {
+        return (.Review, ["deletes a terraform workspace"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_vagrant(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "destroy" { return (.Risky, ["vagrant destroy deletes the virtual machine"]) }
+    if sub == "halt" || sub == "reload" || sub == "suspend" || sub == "resume" || sub == "provision" {
+        return (.Review, ["vagrant $sub"])
+    }
+    (.NotFlagged, [])
+}
+
+// Match (?:^|[\s:])(?:[\w-]+:)?(?<![\w-])<v>(?![\w-])(?:$|[\s;])
+priv fn is_cloud_verb_char(c: u8) -> bool {
+    is_word_byte(c) || c == '-'
+}
+
+priv fn cloud_has_verb(text: str, v: str) -> bool {
+    let b: [u8] = text
+    let vb: [u8] = v
+    let vn: u64 = vb.len()
+    let pos: u64 = 0
+    while bytes_find_from(b, vb, pos) is .Some(idx) {
+        let end: u64 = idx + vn
+        let left_ok: bool = idx == 0 || is_ascii_space(b[idx - 1]) || b[idx - 1] == ':'
+        let right_ok: bool = end == b.len() || is_ascii_space(b[end]) || b[end] == ';'
+        if left_ok && right_ok {
+            // Double check not preceded by word/dash (already true since space/colon/start)
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn rule_cloud(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, cmd: str) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let words = plain_ops(args)
+    let low: Vec<str> = Vec.with_capacity(words.len())
+    let secret_ctx: bool = false
+    for w in words {
+        let lw = to_lower_ascii(w)
+        match lw {
+            "cp" | "copy" | "sync" | "mv" | "move" | "push" | "put" | "upload" | "import" | "scp" => seg.info.upload = true,
+            _ => (),
+        }
+        let lb: [u8] = lw
+        if bytes_contains_str(lb, "secret") || bytes_contains_str(lb, "token") || bytes_contains_str(lb, "credential") || bytes_contains_str(lb, "password") || bytes_contains_str(lb, "passw") || bytes_contains_str(lb, "key") || bytes_contains_str(lb, "env") || bytes_contains_str(lb, "appsettings") || bytes_contains_str(lb, "connection") || bytes_contains_str(lb, "auth") || bytes_contains_str(lb, "kubeconfig") {
+            secret_ctx = true
+        }
+        low.push(move lw)
+    }
+    let acc = new_acc()
+    let joined = join_spaces(low)
+
+    if secret_ctx {
+        let sec_verbs: [str; 26] = ["show", "list", "ls", "get", "print", "reveal", "export", "dump", "fetch", "download", "view", "decode", "token", "credentials", "password", "secret", "secrets", "appsettings", "env", "keys", "access-token", "connection-strings", "bootstrap", "pull", "whoami", "show"]
+        let mut_verbs: [str; 9] = ["set", "unset", "create", "rotate", "update", "put", "add", "remove", "delete"]
+        let has_sec_v: bool = false
+        for v in sec_verbs {
+            if cloud_has_verb(joined, v) { has_sec_v = true; break }
+        }
+        let has_mut_v: bool = false
+        for v in mut_verbs {
+            if cloud_has_verb(joined, v) { has_mut_v = true; break }
+        }
+        if has_sec_v && !has_mut_v {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "$cmd: reads secrets/credentials")
+        }
+    }
+
+    if cmd == "heroku" {
+        let has_config_sub: bool = false
+        for w in low {
+            if bytes_starts_with(w, "config:") { has_config_sub = true; break }
+        }
+        if vec_contains_str(low, "config") && !has_config_sub {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "heroku config prints environment variables (may expose secrets)")
+        }
+        if vec_contains_str(low, "pg:reset") || vec_contains_str(low, "pg:push") || vec_contains_str(low, "pg:backups:restore") {
+            acc_add(mut acc, .Risky, "heroku database reset/push/restore overwrites a database")
+        }
+        if low.len() > 0 && low[0] == "run" && words.len() > 1 {
+            seg_add_one(mut seg, .Review, "runs a command on a Heroku dyno")
+            let r = analyze(shlex_join(words.view_of()[1..words.len()]), depth + 1, mut ctx)
+            absorb_into(mut seg, mut extras, move r, "heroku run: ")
+        }
+    }
+    if cmd == "supabase" && vec_contains_str(low, "reset") && vec_contains_str(low, "db") {
+        let linked: bool = slice_contains_str(args, "--linked")
+        acc_add(mut acc, if linked { .Risky } else { .Review }, if linked { "supabase db reset (linked remote database)" } else { "supabase db reset" })
+    }
+
+    let risky_verbs: [str; 24] = [
+        "deprovision", "dissociate", "deactivate", "obliterate", "unregister", "terminate", "unassign",
+        "truncate", "destroy", "abandon", "expunge", "delete", "remove", "detach", "unbind", "purge",
+        "erase", "drop", "wipe", "kill", "nuke", "del", "rm", "gc"
+    ]
+    for v in risky_verbs {
+        if cloud_has_verb(joined, v) {
+            acc_add(mut acc, .Risky, "$cmd $v: destructive cloud operation")
+            break
+        }
+    }
+    let review_verbs: [str; 45] = [
+        "rolling-update", "unregistervm", "reconfigure", "deallocate", "regenerate", "uninstall",
+        "redeploy", "recreate", "poweroff", "shutdown", "failover", "suspend", "restart", "disable",
+        "migrate", "replace", "upgrade", "publish", "unpause", "reboot", "resize", "update", "rotate",
+        "cordon", "rename", "revoke", "modify", "resync", "unlink", "delete", "scale", "patch",
+        "reset", "drain", "evict", "pause", "stop", "halt", "link", "push", "down", "off", "stop", "halt", "off"
+    ]
+    for v in review_verbs {
+        if v == "delete" { continue }
+        if cloud_has_verb(joined, v) {
+            acc_add(mut acc, .Review, "$cmd $v: changes cloud resources")
+            break
+        }
+    }
+    for w in words {
+        if is_sensitive(w) { acc_add(mut acc, .Risky, "uploads sensitive file $w") }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_aws(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let ops = operands(args, ["--region", "--profile", "--endpoint-url", "--output", "--query", "--cli-input-json", "--cli-input-yaml", "--cli-read-timeout", "--cli-connect-timeout", "--ca-bundle", "--page-size", "--max-items", "--starting-token", "--filter", "--no-verify-ssl", "--no-cli-pager", "--no-page-size", "--debug"])
+    let svc: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+    let op: str = if ops.len() > 1 { ops[1].clone() } else { "" }
+    let acc = new_acc()
+    if (svc == "s3" || svc == "s3api" || svc == "s3control" || svc == "s3outposts") && (op == "cp" || op == "sync" || op == "mv" || op == "upload") {
+        seg.info.upload = true
+    }
+    match op {
+        "get-secret-value" | "get-parameter" | "get-parameters" | "get-session-token" | "get-authorization-token" | "get-cached-authorization-token" | "get-login-password" | "get-decrypted-secret-value" => {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "reads secrets/tokens from AWS")
+        },
+        _ => (),
+    }
+    if svc == "configure" {
+        for a in ops {
+            let u = to_upper_ascii(a)
+            if bytes_starts_with(u, "AKIA") || bytes_starts_with(u, "ASIA") || bytes_starts_with(u, "SECRET") || bytes_starts_with(a, "aws_secret_access_key") {
+                seg.info.secret = true
+                acc_add(mut acc, .Review, "AWS credentials passed on the command line")
+                break
+            }
+        }
+    }
+    let opb: [u8] = op
+    if svc == "iam" && (bytes_starts_with(opb, "create-") || bytes_starts_with(opb, "put-") || bytes_starts_with(opb, "attach-") || bytes_starts_with(opb, "add-") || bytes_starts_with(opb, "update-") || bytes_starts_with(opb, "tag-") || bytes_starts_with(opb, "delete-user") || bytes_starts_with(opb, "delete-role")) {
+        acc_add(mut acc, .Review, "changes IAM permissions")
+    }
+    if svc == "s3" && op == "sync" && slice_contains_str(args, "--delete") {
+        acc_add(mut acc, .Review, "aws s3 sync --delete removes objects at the destination")
+    }
+    if ops.len() > 2 {
+        for i in 2..ops.len() {
+            let o = ops[i]
+            if is_sensitive(o) { acc_add(mut acc, .Risky, "uploads sensitive file $o") }
+            if is_block_device(o) { acc_add(mut acc, .Risky, "uploads raw block device $o") }
+        }
+    }
+    let is_risky_op: bool = match op {
+        "terminate-instances" | "stop-instances" | "deregister-image" | "schedule-key-deletion" | "rb" | "purge-queue" | "cancel-spot-fleet-requests" | "purge" => true,
+        _ => bytes_starts_with(opb, "delete-") || bytes_starts_with(opb, "purge") || (svc == "s3" && op == "rm" && (slice_contains_str(args, "--recursive") || slice_contains_str(args, "-r"))),
+    }
+    if is_risky_op {
+        acc_add(mut acc, .Risky, "aws $svc $op: destructive operation")
+    } else if bytes_starts_with(opb, "modify-") || bytes_starts_with(opb, "update-") || bytes_starts_with(opb, "put-") || bytes_starts_with(opb, "detach-") || bytes_starts_with(opb, "disassociate-") || bytes_starts_with(opb, "revoke-") || bytes_starts_with(opb, "enable-") || bytes_starts_with(opb, "disable-") || bytes_starts_with(opb, "replace-") || bytes_starts_with(opb, "cancel-") || bytes_starts_with(opb, "reboot-instances") || bytes_starts_with(opb, "start-session") || bytes_starts_with(opb, "send-command") || bytes_starts_with(opb, "import-") || bytes_starts_with(opb, "register-") || bytes_starts_with(opb, "associate-") || bytes_starts_with(opb, "attach-") || bytes_starts_with(opb, "authorize-") || bytes_starts_with(opb, "scale-") || bytes_starts_with(opb, "set-") || bytes_starts_with(opb, "reset-") || bytes_starts_with(opb, "add-") || bytes_starts_with(opb, "remove-") || bytes_starts_with(opb, "batch-") || bytes_starts_with(opb, "upload-") || bytes_starts_with(opb, "write-") || bytes_starts_with(opb, "stop-") || bytes_starts_with(opb, "reboot-") {
+        acc_add(mut acc, .Review, "aws $svc $op")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_gcloud(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let ops = operands(args, ["--configuration", "--account", "--project", "--region", "--zone", "--format", "--filter", "--flags-file", "--flatten", "--limit", "--sort-by", "--verbosity", "--log-http", "--access-token-file", "--impersonate-service-account", "--billing-project"])
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    let acc = new_acc()
+    let joined = join_spaces(low)
+    let jb: [u8] = joined
+    if bytes_contains_str(jb, "print-access-token") || bytes_contains_str(jb, "print-identity-token") || bytes_contains_str(jb, "secrets versions access") || bytes_contains_str(jb, "sql users set-password") {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "gcloud prints credentials/secrets")
+    }
+    let has_risky: bool = false
+    let has_review: bool = false
+    for o in low {
+        match o {
+            "delete" | "deactivate" | "purge" | "deprovision" | "detach" | "unbind" | "dissociate" | "abandon" => has_risky = true,
+            "stop" | "suspend" | "resize" | "patch" | "recreate" | "reset" | "restart" | "redeploy" | "rotate" | "revoke" | "drain" | "modify" | "replace" | "migrate" | "failover" => has_review = true,
+            _ => (),
+        }
+    }
+    if has_risky {
+        acc_add(mut acc, .Risky, "gcloud: destructive cloud operation")
+    } else if has_review {
+        acc_add(mut acc, .Review, "gcloud: changes cloud resources")
+    }
+    if vec_contains_str(low, "services") && (vec_contains_str(low, "enable") || vec_contains_str(low, "disable")) {
+        acc_add(mut acc, .Review, "enables/disables GCP services")
+    }
+    for o in ops {
+        if is_sensitive(o) { acc_add(mut acc, .Risky, "uploads sensitive file $o") }
+    }
+    if vec_contains_str(low, "scp") { seg.info.upload = true }
+    acc_into_result(move acc)
+}
+
+priv fn rule_az(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let ops = operands(args, ["--output", "-o", "--query", "--subscription", "--resource-group", "-g", "--name", "-n", "--location", "-l", "--tenant", "-t", "--service-principal", "-u", "--password", "-p", "--tenant-id", "--client-id", "--client-secret", "--certificate", "--federated-token-file", "--scope", "--audience", "--only-show-errors", "--debug", "--verbose", "--help", "-h", "--use-device-code", "--allow-no-subscriptions", "--vault-name", "--file", "-f", "--account-name", "--account-key", "--connection-string", "--container-name", "--blob-name", "--share-name", "--directory-name", "--overwrite", "--auth-mode", "--timeout", "--tier", "--type", "--size", "--image", "--admin-username", "--authentication-type", "--ssh-key-values", "--generate-ssh-keys", "--public-ip-address", "--subnet", "--vnet-name", "--nsg", "--nic", "--tags", "--plan", "--runtime", "--os-type", "--sku", "--kind", "--registry", "--repository", "--image-name", "--docker-file", "--context", "--cpu", "--memory", "--replicas", "--min-replicas", "--max-replicas", "--ingress", "--target-port", "--registry-server", "--registry-username", "--registry-password"])
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    let acc = new_acc()
+    let joined = join_spaces(low)
+    let jb: [u8] = joined
+    if bytes_contains_str(jb, "get-access-token") || bytes_contains_str(jb, " secret show") || bytes_contains_str(jb, " secret download") || bytes_contains_str(jb, " key show") || bytes_contains_str(jb, "keys list") || bytes_contains_str(jb, "list-keys") || (bytes_contains_str(jb, "connection-string") && bytes_contains_str(jb, "show")) || (bytes_contains_str(jb, "appsettings") && bytes_contains_str(jb, "list")) {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "az prints secrets/keys/tokens")
+    }
+    let has_risky: bool = false
+    let has_review: bool = false
+    for o in low {
+        match o {
+            "delete" | "purge" | "terminate" => has_risky = true,
+            "stop" | "restart" | "reboot" | "deallocate" | "resize" | "update" | "rotate" | "regenerate" | "reset" | "failover" | "import" | "sync" | "overwrite" => has_review = true,
+            _ => (),
+        }
+        if o == "upload" || o == "cp" || o == "copy" || o == "import" { seg.info.upload = true }
+    }
+    if has_risky {
+        acc_add(mut acc, .Risky, "az: destructive cloud operation")
+    } else if has_review {
+        acc_add(mut acc, .Review, "az: changes cloud resources")
+    }
+    for o in ops {
+        if is_sensitive(o) { acc_add(mut acc, .Risky, "uploads sensitive file $o") }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_rclone(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let (rest, _) = split_opts(args, ["--config", "--cache-dir", "--log-file", "--user-agent", "--timeout", "--contimeout", "--low-level-retries", "--retries", "--retries-sleep", "--transfers", "--checkers", "--buffer-size", "--bwlimit", "--exclude", "--include", "--filter", "--files-from", "--min-size", "--max-size", "--max-depth", "--dump", "--log-level", "-v", "--stats", "--stats-unit", "--stats-one-line", "--stats-interval", "--header-download", "--header-upload", "--metadata", "--metadata-filter", "--umask", "--order-by", "--password-command", "--rc-addr", "--rc-user", "--rc-pass", "--uid", "--gid", "--cert", "--key", "--ca-cert", "--client-cert", "--client-key", "--log-format"])
+    let ops = plain_ops(rest.view_of())
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    let sub2: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+    if sub == "delete" || sub == "purge" || sub == "deletefile" || sub == "deletefiles" || sub == "rmdirs" {
+        return (.Risky, ["rclone $sub deletes remote/local data"])
+    }
+    if sub == "config" {
+        if sub2 == "show" || sub2 == "dump" {
+            seg.info.secret = true
+            return (.Review, ["prints rclone configuration (contains tokens/keys)"])
+        }
+        match sub2 {
+            "create" | "update" | "delete" | "set" | "unset" | "reconnect" | "disconnect" | "edit" | "encrypt" | "refresh" | "connections" => {
+                return (.Review, ["rclone config $sub2"])
+            },
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if sub == "sync" || sub == "move" || sub == "bisync" || sub == "copy" || sub == "copyto" || sub == "copyurl" || sub == "serve" {
+        seg.info.upload = true
+    }
+    if sub == "sync" || sub == "move" || sub == "bisync" || sub == "dedupe" || sub == "cleanup" {
+        return (.Review, ["rclone $sub deletes/mirrors files at the destination"])
+    }
+    if sub == "copy" || sub == "copyto" || sub == "copyurl" {
+        for a in args {
+            if bytes_starts_with(a, "--delete") {
+                return (.Review, ["rclone --delete* removes files"])
+            }
+        }
+    }
+    if ops.len() > 1 {
+        for i in 1..ops.len() {
+            if is_sensitive(ops[i]) {
+                let o = ops[i]
+                return (.Risky, ["transfers sensitive file $o"])
+            }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_db(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let text = join_slice(args, " ")
+    let (v, why) = sql_severity(text)
+    acc_add(mut acc, v, why)
+    let op = first_non_flag(args)
+    if cmd == "mysqladmin" {
+        if op == "drop" {
+            acc_add(mut acc, .Risky, "mysqladmin drop deletes a database")
+        } else {
+            match op {
+                "shutdown" | "kill" | "password" | "reload" | "refresh" | "debug" | "flush-hosts" | "flush-logs" | "flush-tables" | "flush-privileges" | "flush-status" | "flush-threads" => {
+                    acc_add(mut acc, .Review, "mysqladmin $op")
+                },
+                _ => (),
+            }
+        }
+    }
+    if cmd == "pg_restore" && (slice_contains_str(args, "--clean") || slice_contains_str(args, "-c")) {
+        acc_add(mut acc, .Review, "pg_restore --clean drops objects before restoring")
+    }
+    if cmd == "mongorestore" && slice_contains_str(args, "--drop") {
+        acc_add(mut acc, .Review, "mongorestore --drop drops collections before restoring")
+    }
+    if cmd == "etcdctl" && (op == "del" || op == "delete" || op == "put") {
+        acc_add(mut acc, .Review, "etcdctl $op")
+    }
+    if (cmd == "kafka-topics" || cmd == "kafka-configs") && (slice_contains_str(args, "--delete") || slice_contains_str(args, "--alter") || slice_contains_str(args, "--create")) {
+        acc_add(mut acc, .Review, "$cmd modifies Kafka configuration")
+    }
+    if is_sensitive(text) {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "references sensitive files")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_gh(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    seg.info.network = true
+    let (rest, _) = split_opts(args, ["-R", "--repo", "-t", "--token", "--hostname", "-f", "--field", "-F", "--raw-field", "-b", "--body", "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-r", "--reviewer", "-P", "--project", "-T", "--title", "-B", "--base", "-H", "--head", "--name", "--org", "--json", "--jq", "-q", "--app", "--from-owner", "--cache-duration", "--editor", "--commit", "--branch", "--tag", "--draft", "--match-head-commit", "--required-status-checks", "--signature-verification", "--strict", "--admin", "--delete-branch", "--checkout", "--detach", "--force-with-lease", "--message", "--subject", "--body-file", "--web", "--issue", "--discussion", "--comment", "--template", "--group", "--organization", "--team", "--role", "--scope", "--note", "--reason", "--flagged", "--created", "--completed", "--visible", "--verification", "--include-announcements", "--all", "--active", "--locked", "--number", "--limit", "--state", "--author", "--mention", "--search", "--order", "--sort", "--direction", "--exclude", "--extensions", "--email", "--username", "--company", "--blog", "--location", "--bio", "--twitter-username", "--visibility", "--photo", "--status", "--emoji", "--expires-at", "--limited", "--upsert"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sub2: str = if rest.len() > 1 { rest[1].clone() } else { "" }
+    let acc = new_acc()
+    if sub == "auth" && sub2 == "token" {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "prints an authentication token")
+    } else if sub == "secret" {
+        if sub2 == "list" || sub2 == "get" {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "gh secret $sub2")
+        } else if sub2 == "delete" || sub2 == "remove" {
+            acc_add(mut acc, .Review, "deletes repository secrets")
+        }
+    } else if sub == "repo" && sub2 == "delete" {
+        acc_add(mut acc, .Risky, "deletes a GitHub repository")
+    } else if sub == "release" && (sub2 == "delete" || (sub2 == "upload" && slice_contains_str(args, "--clobber"))) {
+        acc_add(mut acc, .Review, "gh release $sub2")
+    } else if sub == "gist" && sub2 == "delete" {
+        acc_add(mut acc, .Review, "deletes a gist")
+    } else if sub == "extension" && sub2 == "install" {
+        acc_add(mut acc, .Review, "installs gh extension code")
+    } else if sub == "codespace" && (sub2 == "delete" || sub2 == "stop" || sub2 == "rebuild") {
+        acc_add(mut acc, .Review, "gh codespace $sub2")
+    } else if sub == "cache" && sub2 == "delete" {
+        acc_add(mut acc, .Review, "deletes GitHub Actions caches")
+    } else if sub == "api" && (slice_contains_str(args, "-X") || slice_contains_str(args, "--method")) {
+        for a in args {
+            let u = to_upper_ascii(a)
+            if u == "DELETE" || u == "PUT" || u == "PATCH" {
+                acc_add(mut acc, .Review, "gh api mutating request")
+                break
+            }
+        }
+    } else if sub == "alias" && sub2 == "set" {
+        acc_add(mut acc, .Review, "gh alias runs arbitrary commands")
+    } else if sub == "project" && (sub2 == "close" || sub2 == "delete") {
+        acc_add(mut acc, .Review, "gh project $sub2")
+    }
+    if cmd == "glab" {
+        if sub == "auth" && vec_contains_str(rest, "status") && (slice_contains_str(args, "-t") || slice_contains_str(args, "--show-token")) {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "prints an authentication token")
+        }
+        if sub == "variable" && (sub2 == "list" || sub2 == "get") {
+            seg.info.secret = true
+            acc_add(mut acc, .Review, "reads CI/CD variables (may contain secrets)")
+        }
+        if sub == "api" {
+            for a in args {
+                if to_upper_ascii(a) == "DELETE" {
+                    acc_add(mut acc, .Review, "glab api mutating request")
+                    break
+                }
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
+priv fn has_phrase_ws(joined: str, phrase: str) -> bool {
+    let jb: [u8] = joined
+    let pb: [u8] = phrase
+    let pn: u64 = pb.len()
+    let pos: u64 = 0
+    while bytes_find_from(jb, pb, pos) is .Some(idx) {
+        let left_ok: bool = idx == 0 || is_ascii_space(jb[idx - 1])
+        let end: u64 = idx + pn
+        let right_ok: bool = end == jb.len() || is_ascii_space(jb[end])
+        if left_ok && right_ok { return true }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn any_phrase_ws(joined: str, phrases: [str]) -> bool {
+    for p in phrases {
+        if has_phrase_ws(joined, p) { return true }
+    }
+    false
+}
+
+priv fn rule_secret_cli(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    let joined = join_spaces(low)
+    let first: str = if low.len() > 0 { low[0].clone() } else { "" }
+    let acc = new_acc()
+
+    let is_show: bool = false
+    let is_del: bool = false
+    let is_rev: bool = false
+    match cmd {
+        "op" => {
+            is_show = any_phrase_ws(joined, ["item get", "document get", "read", "get", "inject", "vault", "account"])
+            is_del = any_phrase_ws(joined, ["delete", "remove"])
+        },
+        "bw" => {
+            is_show = any_phrase_ws(joined, ["get", "list", "export", "serve"])
+            is_del = any_phrase_ws(joined, ["delete"])
+        },
+        "pass" => {
+            let implicit: bool = first.len() > 0 && match first {
+                "init" | "git" | "insert" | "generate" | "ls" | "grep" | "find" | "search" | "version" | "help" | "mv" | "cp" | "rm" | "edit" | "show" => false,
+                _ => true,
+            }
+            is_show = implicit || any_phrase_ws(joined, ["show"])
+            is_del = any_phrase_ws(joined, ["rm"])
+            is_rev = any_phrase_ws(joined, ["mv", "cp", "insert", "edit"])
+        },
+        "gopass" => {
+            is_show = any_phrase_ws(joined, ["show", "cat", "totp", "otp", "json"])
+            is_del = any_phrase_ws(joined, ["rm", "delete", "destroy"])
+            is_rev = any_phrase_ws(joined, ["mv", "move", "insert", "edit", "generate"])
+        },
+        "vault" => {
+            is_show = any_phrase_ws(joined, ["read", "get", "kv get", "token lookup", "token create", "lease lookup"])
+            is_del = any_phrase_ws(joined, ["delete", "destroy", "kv delete", "kv destroy", "token revoke", "lease revoke"])
+            is_rev = any_phrase_ws(joined, ["seal", "unseal", "write", "put", "kv put", "enable", "disable", "policy write", "auth enable", "auth disable", "audit enable", "operator raft remove-peer", "operator step-down"])
+        },
+        "consul" => {
+            is_show = any_phrase_ws(joined, ["kv get"])
+            is_del = any_phrase_ws(joined, ["kv delete", "delete"])
+            is_rev = any_phrase_ws(joined, ["put", "kv put", "deregister", "maintenance", "leave", "force-leave", "reload"])
+        },
+        "nomad" => {
+            is_show = any_phrase_ws(joined, ["acl bootstrap", "acl token self"])
+            is_rev = any_phrase_ws(joined, ["stop", "restart", "drain", "eligibility", "deregister", "gc", "server force-leave", "system gc"])
+        },
+        "security" => {
+            is_show = any_phrase_ws(joined, ["find-generic-password", "find-internet-password", "dump-keychain", "export"])
+            is_del = any_phrase_ws(joined, ["delete-generic-password", "delete-internet-password", "delete-certificate", "delete-identity"])
+            is_rev = any_phrase_ws(joined, ["set-key-partition-list", "authorize", "authorizationdb", "add-generic-password"])
+        },
+        "keyctl" => {
+            is_show = any_phrase_ws(joined, ["print", "print_stacked", "read", "pipe"])
+            is_del = any_phrase_ws(joined, ["revoke", "unlink", "clear", "purge", "invalidate"])
+        },
+        "secret-tool" => {
+            is_show = any_phrase_ws(joined, ["lookup", "search"])
+            is_del = any_phrase_ws(joined, ["clear"])
+        },
+        "doppler" => {
+            is_show = any_phrase_ws(joined, ["secrets download", "secrets get", "secrets json"])
+            is_del = any_phrase_ws(joined, ["secrets delete", "secrets remove", "environments delete", "projects delete", "config delete"])
+        },
+        "infisical" => {
+            is_show = any_phrase_ws(joined, ["secrets get", "secrets list"])
+            is_del = any_phrase_ws(joined, ["secrets delete", "secrets remove", "projects delete", "environments delete"])
+        },
+        _ => (),
+    }
+
+    if is_show {
+        seg.info.secret = true
+        acc_add(mut acc, .Review, "$cmd: reads secrets")
+    }
+    if cmd == "vault" {
+        let jb: [u8] = joined
+        if (has_word_cs(jb, "seal") || bytes_contains_str(jb, "step-down") || bytes_contains_str(jb, "operator raft remove-peer")) && !bytes_contains_str(jb, "unseal") {
+            return (.Risky, ["vault seal/step-down makes the vault unavailable"])
+        }
+    }
+    if is_del {
+        acc_add(mut acc, if cmd == "vault" || cmd == "consul" { .Risky } else { .Review }, "$cmd: deletes secrets/keys")
+    }
+    if is_rev {
+        acc_add(mut acc, .Review, "$cmd: changes secret/key state")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_rabbitmq(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "purge_queue" | "delete_queue" | "delete_vhost" | "reset" | "force_reset" | "delete_exchange" | "delete_user" | "forget_cluster_node" => (.Risky, ["rabbitmqctl $sub"]),
+        "stop_app" | "start_app" | "stop" | "start" | "add_user" | "set_user_tags" | "set_permissions" | "clear_permissions" | "set_policy" | "delete_policy" | "join_cluster" | "update_cluster_nodes" | "enable_feature_flag" | "disable_feature_flag" => (.Review, ["rabbitmqctl $sub"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_kafka_acls(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "--add" || a == "--remove" || a == "--disable" || a == "--downgrade" || a == "--upgrade" {
+            return (.Review, ["changes Kafka ACLs/features"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_multiplexer(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "tmux" {
+        for a in args {
+            if a == "send-keys" || a == "send" || a == "paste-buffer" || a == "send-prefix" {
+                return (.Review, ["sends keystrokes into a tmux pane"])
+            }
+        }
+        let (rest, _) = split_opts(args, ["-s", "-n", "-t", "-F", "-c", "-e", "-d", "-x", "-y", "-l", "-p", "-b", "-Z", "-I", "-P", "-T", "-w", "-h", "-L", "-U", "-X", "-A", "-D", "-E", "-N", "-R", "-S", "-v", "-2", "-8", "-C", "-f", "-r", "-a", "-q", "-M", "-g", "-o", "-u", "-i", "-J", "-H", "-W", "-k", "-z", "-m"])
+        let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+        match sub {
+            "new" | "new-session" | "neww" | "new-window" | "splitw" | "split-window" | "run-shell" | "run" | "respawn" | "respawn-pane" | "respawn-window" | "if-shell" | "command-prompt" => {
+                if rest.len() > 1 {
+                    for i in 1..rest.len() {
+                        if has_whitespace(rest[i]) {
+                            let r = analyze(rest[i], depth + 1, mut ctx)
+                            absorb_into(mut seg, mut extras, move r, "tmux: ")
+                            break
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if cmd == "screen" {
+        if slice_contains_str(args, "-X") {
+            for a in args {
+                if a == "stuff" || a == "eval" || a == "colon" || a == "readbuf" || a == "writebuf" || a == "at" {
+                    return (.Review, ["injects commands/keystrokes into a screen session"])
+                }
+            }
+        }
+        let fb = flag_chars(args)
+        if flag_bits_has(fb, 'd') && flag_bits_has(fb, 'm') {
+            let (rest, _) = split_opts(args, ["-S", "-t", "-c", "-h", "-l", "-w", "-L", "-Logfile", "-U", "-A", "-e", "-T", "-n", "-q", "-r", "-R", "-x", "-p", "-s", "-v", "-i", "-o", "-O", "-C", "-j", "-k", "-f", "-X", "-ls", "-d", "-D", "-m"])
+            let cand_start: u64 = if rest.len() >= 2 {
+                let b0 = base_cmd(rest[0])
+                if !(has_wrapper(b0) || has_rule(b0) || str_contains_byte(rest[0], '/')) { 1 } else { 0 }
+            } else { 0 }
+            if cand_start < rest.len() {
+                let r = analyze(shlex_join(rest.view_of()[cand_start..rest.len()]), depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "screen: ")
+            }
+        }
+    }
+    (seg.verdict, seg.reasons.clone())
+}

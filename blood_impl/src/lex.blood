@@ -1,0 +1,604 @@
+namespace shell_classifier
+
+// Lexing, POSIX shlex tokenizer, comments, heredocs, substitutions, option parsing.
+
+@derive(Copy)
+pub struct ParseError {}
+
+priv fn is_shlex_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn is_shlex_punct(c: u8) -> bool {
+    c == '(' || c == ')' || c == ';' || c == '<' || c == '>' || c == '|' || c == '&'
+}
+
+priv fn is_comment_boundary(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '<' || c == '>'
+}
+
+// Exact equivalent of Python's shlex.shlex(text, posix=True, punctuation_chars=True)
+// with whitespace_split=True and commenters="".
+priv fn tokenize(text: str) -> Vec<str> fails { ParseError } {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let tokens: Vec<str> = Vec.with_capacity(16)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+
+    while i < n {
+        while i < n && is_shlex_ws(b[i]) {
+            i += 1
+        }
+        if i >= n { break }
+
+        let c: u8 = b[i]
+        if is_shlex_punct(c) {
+            let start: u64 = i
+            while i < n && is_shlex_punct(b[i]) {
+                i += 1
+            }
+            tokens.push(slice_str(text, start, i))
+            continue
+        }
+
+        buf.clear()
+        let quoted: bool = false
+        while i < n {
+            let ch: u8 = b[i]
+            if is_shlex_ws(ch) || is_shlex_punct(ch) {
+                break
+            }
+            if ch == '\\' {
+                i += 1
+                if i >= n {
+                    fail ParseError {}
+                }
+                buf.push_byte(b[i])
+                i += 1
+                continue
+            }
+            if ch == '\'' {
+                quoted = true
+                i += 1
+                let found_end: bool = false
+                while i < n {
+                    if b[i] == '\'' {
+                        i += 1
+                        found_end = true
+                        break
+                    }
+                    buf.push_byte(b[i])
+                    i += 1
+                }
+                if !found_end {
+                    fail ParseError {}
+                }
+                continue
+            }
+            if ch == '"' {
+                quoted = true
+                i += 1
+                let found_end: bool = false
+                while i < n {
+                    let dc: u8 = b[i]
+                    if dc == '"' {
+                        i += 1
+                        found_end = true
+                        break
+                    }
+                    if dc == '\\' {
+                        i += 1
+                        if i >= n {
+                            fail ParseError {}
+                        }
+                        let esc: u8 = b[i]
+                        if esc == '"' || esc == '\\' {
+                            buf.push_byte(esc)
+                        } else {
+                            buf.push_byte('\\')
+                            buf.push_byte(esc)
+                        }
+                        i += 1
+                        continue
+                    }
+                    buf.push_byte(dc)
+                    i += 1
+                }
+                if !found_end {
+                    fail ParseError {}
+                }
+                continue
+            }
+            buf.push_byte(ch)
+            i += 1
+        }
+        if buf.len() > 0 || quoted {
+            let s = buf.to_str() ?? ""
+            tokens.push(move s)
+        }
+    }
+    tokens
+}
+
+priv fn in_quote(line: str, pos: u64) -> bool {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let sq: bool = false
+    let dq: bool = false
+    let i: u64 = 0
+    while i < pos && i < n {
+        let c: u8 = b[i]
+        if c == '\\' && !sq {
+            i += 2
+            continue
+        }
+        if c == '\'' && !dq {
+            sq = !sq
+        } else if c == '"' && !sq {
+            dq = !dq
+        }
+        i += 1
+    }
+    sq || dq
+}
+
+priv fn strip_comments(text: str) -> str {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    // Fast path: if no '#' and no '\r', return as-is
+    let has_hash: bool = bytes_find_byte_from(b, '#', 0) is .Some(_)
+    let has_cr: bool = bytes_find_byte_from(b, '\r', 0) is .Some(_)
+    if !has_hash && !has_cr {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let sq: bool = false
+    let dq: bool = false
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\\' && !sq {
+            out.push_byte(c)
+            if i + 1 < n && b[i + 1] != '\r' {
+                out.push_byte(b[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if c == '\'' && !dq {
+            sq = !sq
+        } else if c == '"' && !sq {
+            dq = !dq
+        } else if c == '#' && !sq && !dq && (i == 0 || is_comment_boundary(b[i - 1])) {
+            if bytes_find_byte_from(b, '\n', i) is .Some(nl) {
+                i = nl
+                continue
+            } else {
+                break
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn match_paren(b: [u8], open_pos: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for k in open_pos..b.len() {
+        if b[k] == '(' {
+            depth += 1
+        } else if b[k] == ')' {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 { return .Some(k) }
+        }
+    }
+    .None
+}
+
+// Search for (?<!<)<<(?!<)-?\s*\\?['"]?([A-Za-z_][A-Za-z0-9_]*)
+priv fn find_heredoc(line: str) -> Option<(u64, u64, str)> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    if n < 3 { return .None }
+    let i: u64 = 0
+    while i + 2 < n {
+        if b[i] == '<' && b[i + 1] == '<' {
+            let prev_lt: bool = i > 0 && b[i - 1] == '<'
+            let next_lt: bool = i + 2 < n && b[i + 2] == '<'
+            if !prev_lt && !next_lt {
+                let k: u64 = i + 2
+                if k < n && b[k] == '-' { k += 1 }
+                while k < n && is_ascii_space(b[k]) { k += 1 }
+                if k < n && b[k] == '\\' { k += 1 }
+                if k < n && (b[k] == '\'' || b[k] == '"') { k += 1 }
+                if k < n && (is_ascii_alpha(b[k]) || b[k] == '_') {
+                    let dstart: u64 = k
+                    while k < n && (is_ascii_alnum(b[k]) || b[k] == '_') { k += 1 }
+                    return .Some((i, k, slice_str(line, dstart, k)))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_devtcp(text: str) -> bool {
+    let b: [u8] = text
+    bytes_contains_str(b, "/dev/tcp/") || bytes_contains_str(b, "/dev/udp/")
+}
+
+// Match ([^\s(){}|&;']{1,32})\s*\(\)\s*\{[^}]{0,200}?\1\s*\|\s*\1\s*&[^}]{0,200}?\}\s*;\s*\1
+priv fn is_fb_name_byte(c: u8) -> bool {
+    !is_ascii_space(c) && c != '(' && c != ')' && c != '{' && c != '}' && c != '|' && c != '&' && c != ';' && c != '\''
+}
+
+priv fn has_forkbomb(text: str) -> bool {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    // Fast pre-check: must contain "()" and "{" and "|" and "&" and "}"
+    if !(bytes_contains_str(b, "()") && bytes_find_byte_from(b, '{', 0) is .Some(_) && bytes_find_byte_from(b, '|', 0) is .Some(_) && bytes_find_byte_from(b, '&', 0) is .Some(_)) {
+        return false
+    }
+    let pos: u64 = 0
+    while bytes_find_from(b, "()", pos) is .Some(paren_pos) {
+        // Walk backwards over spaces to find function name
+        let name_end: u64 = paren_pos
+        while name_end > 0 && is_ascii_space(b[name_end - 1]) { name_end -= 1 }
+        let name_start: u64 = name_end
+        while name_start > 0 && (name_end - name_start) < 32 && is_fb_name_byte(b[name_start - 1]) {
+            name_start -= 1
+        }
+        if name_end > name_start {
+            let fname = b[name_start..name_end]
+            let flen: u64 = fname.len()
+            let k: u64 = paren_pos + 2
+            while k < n && is_ascii_space(b[k]) { k += 1 }
+            if k < n && b[k] == '{' {
+                let body_start: u64 = k + 1
+                if bytes_find_byte_from(b, '}', body_start) is .Some(brace_end) {
+                    if brace_end - body_start <= 420 {
+                        let body = b[body_start..brace_end]
+                        // Check fname \s* | \s* fname \s* &
+                        let bp: u64 = 0
+                        let found_pipe_rec: bool = false
+                        while bytes_find_from(body, fname, bp) is .Some(f1) {
+                            let j: u64 = f1 + flen
+                            while j < body.len() && is_ascii_space(body[j]) { j += 1 }
+                            if j < body.len() && body[j] == '|' {
+                                j += 1
+                                while j < body.len() && is_ascii_space(body[j]) { j += 1 }
+                                if j + flen <= body.len() && bytes_eq(body[j..(j + flen)], fname) {
+                                    let j2: u64 = j + flen
+                                    while j2 < body.len() && is_ascii_space(body[j2]) { j2 += 1 }
+                                    if j2 < body.len() && body[j2] == '&' {
+                                        found_pipe_rec = true
+                                        break
+                                    }
+                                }
+                            }
+                            bp = f1 + 1
+                        }
+                        if found_pipe_rec {
+                            let after: u64 = brace_end + 1
+                            while after < n && is_ascii_space(b[after]) { after += 1 }
+                            if after < n && b[after] == ';' {
+                                after += 1
+                                while after < n && is_ascii_space(b[after]) { after += 1 }
+                                if after + flen <= n && bytes_eq(b[after..(after + flen)], fname) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = paren_pos + 2
+    }
+    false
+}
+
+priv fn is_chain_sep(t: str) -> bool {
+    match t {
+        ";" | ";;" | ";;&" | ";&" | "&" | "&&" | "||" => true,
+        _ => false,
+    }
+}
+
+priv fn is_pipe_sep(t: str) -> bool {
+    t == "|" || t == "|&"
+}
+
+priv fn is_punct_tok(t: str) -> bool {
+    let b: [u8] = t
+    let n: u64 = b.len()
+    if n == 0 || n > 3 { return false }
+    for i in 0..n {
+        let c: u8 = b[i]
+        if c != '<' && c != '>' && c != '|' && c != '&' && c != ';' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_redir_tok(t: str) -> bool {
+    let b: [u8] = t
+    let n: u64 = b.len()
+    if n == 0 || n > 3 { return false }
+    let has_angle: bool = false
+    for i in 0..n {
+        let c: u8 = b[i]
+        if c == '<' || c == '>' {
+            has_angle = true
+        } else if c != '|' && c != '&' {
+            return false
+        }
+    }
+    has_angle
+}
+
+priv fn is_prefix_strip_word(w: str) -> bool {
+    match w {
+        "!" | "{" | "}" | "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "for" | "case" | "function" | "select" | "time" | "coproc" => true,
+        _ => false,
+    }
+}
+
+priv fn is_dur_token(s: str) -> bool {
+    // ^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d)?|->?|\d+-\d+)$
+    if s == "-" || s == "->" { return true }
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0 || !is_ascii_digit(b[0]) { return false }
+    let i: u64 = 0
+    while i < n && is_ascii_digit(b[i]) { i += 1 }
+    if i == n { return true }
+    if b[i] == '-' {
+        i += 1
+        if i >= n || !is_ascii_digit(b[i]) { return false }
+        while i < n && is_ascii_digit(b[i]) { i += 1 }
+        return i == n
+    }
+    if b[i] == '.' {
+        i += 1
+        if i >= n || !is_ascii_digit(b[i]) { return false }
+        while i < n && is_ascii_digit(b[i]) { i += 1 }
+    }
+    if i == n { return true }
+    let rem = b[i..n]
+    bytes_eq_str(rem, "ms") || bytes_eq_str(rem, "s") || bytes_eq_str(rem, "m") || bytes_eq_str(rem, "h") || bytes_eq_str(rem, "d")
+}
+
+// =========================================================== option helpers
+
+// Bitset of ASCII short flag characters (0..128) for O(1) zero-alloc checks!
+@derive(Copy, Eq)
+pub struct FlagBits {
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+priv fn flag_bits_set(mut fb: FlagBits, ch: u8) {
+    if ch < 64u8 {
+        fb.lo = fb.lo | (1u64 << ch.to_u64())
+    } else if ch < 128u8 {
+        fb.hi = fb.hi | (1u64 << (ch - 64u8).to_u64())
+    }
+}
+
+priv fn flag_bits_has(fb: FlagBits, ch: u8) -> bool {
+    if ch < 64u8 {
+        (fb.lo & (1u64 << ch.to_u64())) != 0
+    } else if ch < 128u8 {
+        (fb.hi & (1u64 << (ch - 64u8).to_u64())) != 0
+    } else {
+        false
+    }
+}
+
+priv fn flag_chars(args: [str]) -> FlagBits {
+    let fb = FlagBits {}
+    for a in args {
+        if a == "--" { break }
+        let b: [u8] = a
+        if b.len() <= 1 || b[0] != '-' { continue }
+        if b[1] == '-' { continue }
+        for i in 1..b.len() {
+            flag_bits_set(mut fb, b[i])
+        }
+    }
+    fb
+}
+
+priv fn has_short_flag(args: [str], ch: u8) -> bool {
+    flag_bits_has(flag_chars(args), ch)
+}
+
+priv fn has_long_opt(args: [str], name: str) -> bool {
+    let nb: [u8] = name
+    for a in args {
+        if a == name { return true }
+        let ab: [u8] = a
+        if ab.len() > nb.len() && bytes_starts_with(ab, name) && ab[nb.len()] == '=' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_opt_list(args: [str], names: [str]) -> bool {
+    let fb = flag_chars(args)
+    for n in names {
+        let nb: [u8] = n
+        if nb.len() >= 2 && nb[0] == '-' && nb[1] == '-' {
+            if has_long_opt(args, n) { return true }
+        } else if nb.len() == 1 {
+            if flag_bits_has(fb, nb[0]) || slice_contains_str(args, n) { return true }
+        } else {
+            if slice_contains_str(args, n) { return true }
+        }
+    }
+    false
+}
+
+priv fn value_opt_short_bits(value_opts: [str]) -> FlagBits {
+    let fb = FlagBits {}
+    for v in value_opts {
+        let vb: [u8] = v
+        if vb.len() == 2 && vb[0] == '-' {
+            flag_bits_set(mut fb, vb[1])
+        }
+    }
+    fb
+}
+
+priv fn operands(args: [str], value_opts: [str]) -> Vec<str> {
+    let res: Vec<str> = Vec.with_capacity(args.len())
+    let short = value_opt_short_bits(value_opts)
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..n { res.push(args[j].clone()) }
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (lhs, has_eq, _) = partition_eq(a)
+            if slice_contains_str(value_opts, lhs) && !has_eq {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            let hit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if flag_bits_has(short, ab[k]) {
+                    hit = .Some(k)
+                    break
+                }
+            }
+            if hit is .Some(hk) {
+                if hk < ab.len() - 1 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        res.push(a.clone())
+        i += 1
+    }
+    res
+}
+
+priv fn split_opts(args: [str], value_opts: [str]) -> (Vec<str>, Vec<str>) {
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    let seen: Vec<str> = Vec.with_capacity(4)
+    let short = value_opt_short_bits(value_opts)
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..n { rest.push(args[j].clone()) }
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (lhs, has_eq, _) = partition_eq(a)
+            let is_val: bool = slice_contains_str(value_opts, lhs)
+            seen.push(move lhs)
+            if is_val && !has_eq {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            seen.push(a.clone())
+            let hit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if flag_bits_has(short, ab[k]) {
+                    hit = .Some(k)
+                    break
+                }
+            }
+            if hit is .Some(hk) {
+                if hk < ab.len() - 1 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        for j in i..n { rest.push(args[j].clone()) }
+        break
+    }
+    (rest, seen)
+}
+
+priv fn opt_value(args: [str], names: [str]) -> Option<str> {
+    let shorts = FlagBits {}
+    for nm in names {
+        let nb: [u8] = nm
+        if nb.len() == 2 && nb[0] == '-' {
+            flag_bits_set(mut shorts, nb[1])
+        }
+    }
+    let n: u64 = args.len()
+    for k in 0..n {
+        let a = args[k]
+        if slice_contains_str(names, a) {
+            return if k + 1 < n { .Some(args[k + 1].clone()) } else { .None }
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (lhs, has_eq, rhs) = partition_eq(a)
+            if has_eq && slice_contains_str(names, lhs) {
+                return .Some(move rhs)
+            }
+        }
+        if ab.len() > 2 && ab[0] == '-' && ab[1] != '-' {
+            if flag_bits_has(shorts, ab[ab.len() - 1]) {
+                return if k + 1 < n { .Some(args[k + 1].clone()) } else { .None }
+            }
+        }
+    }
+    .None
+}
+
+// Non-flag positionals (simple filter `[a for a in args if not a.startswith("-")]`)
+priv fn plain_ops(args: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || ab[0] != '-' {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn first_non_flag(args: [str]) -> str {
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || ab[0] != '-' {
+            return a.clone()
+        }
+    }
+    ""
+}

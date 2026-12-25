@@ -1,0 +1,518 @@
+namespace shell_classifier
+
+// SQL severity analysis and inline interpreter code scanning (zero regex).
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < b.len() && is_ascii_space(b[i]) { i += 1 }
+    i
+}
+
+priv fn match_one_word_ci_at(b: [u8], pos: u64, word: str) -> Option<u64> {
+    if pos > 0 && is_word_byte(b[pos - 1]) { return .None }
+    let wb: [u8] = word
+    if pos + wb.len() > b.len() { return .None }
+    for j in 0..wb.len() {
+        if lower_byte(b[pos + j]) != lower_byte(wb[j]) { return .None }
+    }
+    let end: u64 = pos + wb.len()
+    if end < b.len() && is_word_byte(b[end]) { return .None }
+    .Some(end)
+}
+
+// Match a whitespace-separated sequence of case-insensitive keywords starting at word boundary.
+// Returns end index of match if matched.
+priv fn match_words_ci_at(b: [u8], pos: u64, words: [str]) -> Option<u64> {
+    if words.len() == 0 { return .None }
+    if pos > 0 && is_word_byte(b[pos - 1]) { return .None }
+    let i: u64 = pos
+    for wi in 0..words.len() {
+        if wi > 0 {
+            let ws_start: u64 = i
+            while i < b.len() && is_ascii_space(b[i]) { i += 1 }
+            if i == ws_start { return .None }
+        }
+        let wb: [u8] = words[wi]
+        if i + wb.len() > b.len() { return .None }
+        for j in 0..wb.len() {
+            if lower_byte(b[i + j]) != lower_byte(wb[j]) { return .None }
+        }
+        i += wb.len()
+    }
+    if i < b.len() && is_word_byte(b[i]) { return .None }
+    .Some(i)
+}
+
+priv fn find_word_seq_ci(b: [u8], words: [str]) -> Option<(u64, u64)> {
+    if words.len() == 0 { return .None }
+    let first: [u8] = words[0]
+    let pos: u64 = 0
+    while bytes_find_ci_from(b, first, pos) is .Some(idx) {
+        if match_words_ci_at(b, idx, words) is .Some(end_idx) {
+            return .Some((idx, end_idx))
+        }
+        pos = idx + 1
+    }
+    .None
+}
+
+priv fn find_sql_risky(text: str) -> Option<str> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+
+    // Check DROP <target>
+    let pos: u64 = 0
+    while find_word_ci_from(b, "drop", pos) is .Some(idx) {
+        let after: u64 = skip_ws(b, idx + 4)
+        if after > idx + 4 {
+            let targets: [str; 12] = [
+                "table", "database", "db", "schema", "extension", "type", "server",
+                "publication", "subscription", "tablespace", "collection", "owner"
+            ]
+            for tgt in targets {
+                if tgt == "owner" {
+                    if match_words_ci_at(b, after, ["owner", "to"]) is .Some(e) {
+                        return .Some(slice_str(text, idx, e))
+                    }
+                } else {
+                    if match_one_word_ci_at(b, after, tgt) is .Some(e) {
+                        return .Some(slice_str(text, idx, e))
+                    }
+                }
+            }
+            if match_words_ci_at(b, after, ["index", "concurrently", "if", "exists"]) is .Some(e) {
+                return .Some(slice_str(text, idx, e))
+            }
+        }
+        pos = idx + 4
+    }
+
+    // Single-word SQL risky keywords
+    let singles: [str; 8] = [
+        "truncate", "flushall", "flushdb", "shutdown", "slaveof", "replicaof",
+        "pg_terminate_backend", "dropdb"
+    ]
+    for kw in singles {
+        if find_word_ci_from(b, kw, 0) is .Some(idx) {
+            let kb: [u8] = kw
+            return .Some(slice_str(text, idx, idx + kb.len()))
+        }
+    }
+    if find_word_ci_from(b, "dropsdb", 0) is .Some(idx) {
+        return .Some(slice_str(text, idx, idx + 7))
+    }
+
+    // Multi-word sequences
+    if find_word_seq_ci(b, ["alter", "system"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["config", "set", "dir"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["config", "set", "dbfilename"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["debug", "jmap"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["debug", "segfault"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["debug", "sleep"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["debug", "object"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["purge", "master", "logs"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["purge", "binary", "logs"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["reset", "master"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["kill", "query"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["kill", "connection"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["kill", "session"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["stop", "master"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["stop", "replica"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["stop", "slave"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["remove", "shard"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["rename", "user"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+    if find_word_seq_ci(b, ["exec", "xp_cmdshell"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
+
+    // Mongo / JS / ORM patterns
+    if bytes_find_ci_from(b, "dropdatabase", 0) is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 12)
+        if k < n && b[k] == '(' { return .Some(slice_str(text, idx, k + 1)) }
+    }
+    if bytes_find_ci_from(b, ".drop", 0) is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 5)
+        if k < n && b[k] == '(' {
+            let k2: u64 = skip_ws(b, k + 1)
+            if k2 < n && b[k2] == ')' { return .Some(slice_str(text, idx, k2 + 1)) }
+        }
+    }
+    if find_word_ci_from(b, "db.drop", 0) is .Some(idx) {
+        return .Some(slice_str(text, idx, idx + 7))
+    }
+    if bytes_find_ci_from(b, "deletemany", 0) is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 10)
+        if k < n && b[k] == '(' {
+            let k2: u64 = skip_ws(b, k + 1)
+            if k2 < n && b[k2] == '{' {
+                let k3: u64 = skip_ws(b, k2 + 1)
+                if k3 < n && b[k3] == '}' {
+                    let k4: u64 = skip_ws(b, k3 + 1)
+                    if k4 < n && b[k4] == ')' {
+                        return .Some(slice_str(text, idx, k4 + 1))
+                    }
+                }
+            }
+        }
+    }
+    if bytes_find_ci_from(b, "delete_all", 0) is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 10)
+        if k < n && b[k] == '(' { return .Some(slice_str(text, idx, k + 1)) }
+    }
+    .None
+}
+
+priv fn has_sql_review(text: str) -> bool {
+    let b: [u8] = text
+    let n: u64 = b.len()
+
+    let pos: u64 = 0
+    while find_word_ci_from(b, "drop", pos) is .Some(idx) {
+        let after: u64 = skip_ws(b, idx + 4)
+        if after > idx + 4 {
+            let targets: [str; 9] = ["index", "view", "user", "role", "function", "trigger", "sequence", "procedure", "foreign"]
+            for tgt in targets {
+                if tgt == "foreign" {
+                    if match_words_ci_at(b, after, ["foreign", "table"]) is .Some(_) { return true }
+                } else if match_one_word_ci_at(b, after, tgt) is .Some(_) {
+                    return true
+                }
+            }
+            if match_words_ci_at(b, after, ["materialized", "view"]) is .Some(_) { return true }
+        }
+        pos = idx + 4
+    }
+
+    if find_word_seq_ci(b, ["alter", "table"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["alter", "database"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["alter", "schema"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["alter", "user"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["alter", "index"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["create", "user"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["create", "role"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["set", "password"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["vacuum", "full"]) is .Some(_) { return true }
+    if find_word_seq_ci(b, ["disable", "trigger"]) is .Some(_) { return true }
+    if has_word_ci(b, "reindex") { return true }
+
+    // \bGRANT\s | \bREVOKE\s | \bLOAD\s+['"]
+    if find_word_ci_from(b, "grant", 0) is .Some(idx) {
+        if idx + 5 < n && is_ascii_space(b[idx + 5]) { return true }
+    }
+    if find_word_ci_from(b, "revoke", 0) is .Some(idx) {
+        if idx + 6 < n && is_ascii_space(b[idx + 6]) { return true }
+    }
+    if find_word_ci_from(b, "load", 0) is .Some(idx) {
+        let after: u64 = skip_ws(b, idx + 4)
+        if after > idx + 4 && after < n && (b[after] == '\'' || b[after] == '"') { return true }
+    }
+    // \bCOPY\s+\S+\s+FROM\s+PROGRAM\b | \bCOPY\s+.*\sFROM\s+['"]/
+    if find_word_ci_from(b, "copy", 0) is .Some(idx) {
+        let rest = b[(idx + 4)..n]
+        if find_word_seq_ci(rest, ["from", "program"]) is .Some(_) { return true }
+        if find_word_ci_from(rest, "from", 0) is .Some(fidx) {
+            let after: u64 = skip_ws(rest, fidx + 4)
+            if after + 1 < rest.len() && (rest[after] == '\'' || rest[after] == '"') && rest[after + 1] == '/' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sql_severity(text: str) -> (Verdict, str) {
+    let b: [u8] = text
+    let n: u64 = b.len()
+
+    // \bDELETE\s+FROM\s+([^;]*) without \bWHERE\b
+    let pos: u64 = 0
+    while find_word_ci_from(b, "delete", pos) is .Some(idx) {
+        if match_words_ci_at(b, idx, ["delete", "from"]) is .Some(end_df) {
+            let after: u64 = skip_ws(b, end_df)
+            if after > end_df {
+                let semi = bytes_find_byte_from(b, ';', after)
+                let seg_end: u64 = if semi is .Some(si) { si } else { n }
+                if !has_word_ci(b[after..seg_end], "where") {
+                    return (.Risky, "DELETE without WHERE")
+                }
+            }
+        }
+        pos = idx + 6
+    }
+
+    // \bUPDATE\s+[\w."`']+\s+SET\s+([^;]*) without \bWHERE\b
+    let upos: u64 = 0
+    while find_word_ci_from(b, "update", upos) is .Some(idx) {
+        let after_u: u64 = skip_ws(b, idx + 6)
+        if after_u > idx + 6 {
+            let t: u64 = after_u
+            while t < n && (is_word_byte(b[t]) || b[t] == '.' || b[t] == '"' || b[t] == '`' || b[t] == '\'') {
+                t += 1
+            }
+            if t > after_u {
+                let after_t: u64 = skip_ws(b, t)
+                if after_t > t {
+                    if match_words_ci_at(b, after_t, ["set"]) is .Some(end_set) {
+                        let after_set: u64 = skip_ws(b, end_set)
+                        if after_set > end_set {
+                            let semi = bytes_find_byte_from(b, ';', after_set)
+                            let seg_end: u64 = if semi is .Some(si) { si } else { n }
+                            if !has_word_ci(b[after_set..seg_end], "where") {
+                                return (.Risky, "UPDATE without WHERE")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        upos = idx + 6
+    }
+
+    if find_sql_risky(text) is .Some(m) {
+        let mt = m.trim()
+        let clip = if mt.len() > 40 { slice_str(mt, 0, 40) } else { mt }
+        return (.Risky, "destructive SQL ($clip)")
+    }
+    if has_sql_review(text) {
+        return (.Review, "schema/permission-changing SQL")
+    }
+    (.NotFlagged, "")
+}
+
+// ==================================================== inline code scanner
+
+priv fn check_inline_risky(code: str) -> Option<str> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+
+    // 1. \brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(?:\s|$|['"]) or ~
+    let pos: u64 = 0
+    while find_word_cs_from(b, "rm", pos) is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 2)
+        if k > idx + 2 && k < n && b[k] == '-' {
+            let fstart: u64 = k + 1
+            let has_r: bool = false
+            let j: u64 = fstart
+            while j < n && is_ascii_alpha(b[j]) {
+                if b[j] == 'r' { has_r = true }
+                j += 1
+            }
+            if has_r && j > fstart {
+                let after: u64 = skip_ws(b, j)
+                if after > j && after < n {
+                    if b[after] == '/' && (after + 1 == n || is_ascii_space(b[after + 1]) || b[after + 1] == '\'' || b[after + 1] == '"') {
+                        return .Some("recursive delete of /")
+                    }
+                    if b[after] == '~' {
+                        return .Some("recursive delete of the home directory")
+                    }
+                }
+            }
+        }
+        pos = idx + 2
+    }
+
+    // 2. rmtree(\s*(os.path.expanduser(\s*)?['"](/|~/?)['"]
+    if bytes_find_str(b, "rmtree(") is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 7)
+        if bytes_starts_with(b[k..n], "os.path.expanduser(") {
+            k = skip_ws(b, k + 19)
+        }
+        if k + 2 < n && (b[k] == '\'' || b[k] == '"') {
+            let rest = b[(k + 1)..n]
+            if (rest.len() >= 2 && (rest[0] == '/' || rest[0] == '~') && (rest[1] == '\'' || rest[1] == '"')) || (rest.len() >= 3 && rest[0] == '~' && rest[1] == '/' && (rest[2] == '\'' || rest[2] == '"')) {
+                return .Some("recursive delete of a top-level directory")
+            }
+        }
+    }
+
+    // 3. \bmkfs
+    if find_word_cs_from(b, "mkfs", 0) is .Some(_) || bytes_contains_str(b, "mkfs.") || bytes_contains_str(b, "mkfs-") {
+        // verify left boundary for mkfs
+        let mp: u64 = 0
+        while bytes_find_from(b, "mkfs", mp) is .Some(midx) {
+            if midx == 0 || !is_word_byte(b[midx - 1]) {
+                return .Some("formats a filesystem")
+            }
+            mp = midx + 4
+        }
+    }
+
+    // 4. of=/dev/(sd|nvme|mmcblk|hd|vd)
+    if bytes_contains_str(b, "of=/dev/sd") || bytes_contains_str(b, "of=/dev/nvme") || bytes_contains_str(b, "of=/dev/mmcblk") || bytes_contains_str(b, "of=/dev/hd") || bytes_contains_str(b, "of=/dev/vd") {
+        return .Some("writes to a block device")
+    }
+
+    // 5. /dev/tcp/ or /dev/udp/
+    if has_devtcp(code) {
+        return .Some("network shell redirection (reverse shell pattern)")
+    }
+
+    // Line-by-line checks for [^\n]* patterns
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end: u64 = if bytes_find_byte_from(b, '\n', line_start) is .Some(nl) { nl } else { n }
+        let lb = b[line_start..line_end]
+
+        // 6 & 7. socket + subprocess/os.system/popen/exec/child_process/spawn on same line
+        let has_sock: bool = has_word_cs(lb, "socket") || has_word_cs(lb, "Socket")
+        if has_sock {
+            let has_exec: bool = has_word_cs(lb, "subprocess") || bytes_contains_str(lb, "os.system") || has_word_cs(lb, "popen") || has_word_cs(lb, "exec") || has_word_cs(lb, "child_process") || has_word_cs(lb, "spawn")
+            if has_exec {
+                return .Some("reverse shell pattern")
+            }
+        }
+
+        // 8 & 9. http post / curl + secret word on same line
+        let has_net: bool = bytes_contains_str(lb, "requests.post") || has_word_cs(lb, "urlopen") || bytes_contains_str(lb, "fetch(") || bytes_contains_str(lb, "axios.post") || bytes_contains_str(lb, "http.Post") || has_word_cs(lb, "curl")
+        if has_net {
+            let has_sec: bool = has_word_cs(lb, "shadow") || has_word_cs(lb, "id_rsa") || bytes_contains_str(lb, ".env") || bytes_contains_str(lb, ".aws") || bytes_contains_str(lb, ".ssh") || has_word_cs(lb, "credential") || has_word_cs(lb, "token") || has_word_cs(lb, "passwd")
+            if has_sec {
+                return .Some("sends secrets over the network")
+            }
+        }
+
+        // 15. child_process ... \brm\s+-rf
+        if bytes_contains_str(lb, "child_process") {
+            if bytes_find_str(lb, "child_process") is .Some(cp) {
+                let tail = lb[cp..lb.len()]
+                if find_word_cs_from(tail, "rm", 0) is .Some(ri) {
+                    let after: u64 = skip_ws(tail, ri + 2)
+                    if after > ri + 2 && bytes_starts_with(tail[after..tail.len()], "-rf") {
+                        return .Some("deletes files via a child process")
+                    }
+                }
+            }
+        }
+
+        // 17. nc/ncat/netcat/socat ... (-e|--exec|EXEC:|exec:) /?(bin/)?(ba|z|da)?sh
+        let has_nc: bool = has_word_cs(lb, "nc") || has_word_cs(lb, "ncat") || has_word_cs(lb, "netcat") || has_word_cs(lb, "socat")
+        if has_nc {
+            if bytes_contains_str(lb, "-e") || bytes_contains_str(lb, "--exec") || bytes_contains_str(lb, "EXEC:") || bytes_contains_str(lb, "exec:") {
+                if bytes_contains_str(lb, "sh") {
+                    return .Some("binds a shell to a network connection")
+                }
+            }
+        }
+
+        if line_end == n { break }
+        line_start = line_end + 1
+    }
+
+    // 10. b64decode([^)]{40,})
+    if bytes_find_str(b, "b64decode(") is .Some(idx) {
+        let start: u64 = idx + 10
+        if bytes_find_byte_from(b, ')', start) is .Some(end_p) {
+            if end_p - start >= 40 {
+                return .Some("executes a long base64 blob")
+            }
+        }
+    }
+
+    // 11. (?:\x[0-9a-fA-F]{2}){8,}
+    let hx_pos: u64 = 0
+    while bytes_find_from(b, "\\x", hx_pos) is .Some(idx) {
+        let cnt: u64 = 0
+        let k: u64 = idx
+        while k + 3 < n && b[k] == '\\' && b[k + 1] == 'x' && is_hex_digit(b[k + 2]) && is_hex_digit(b[k + 3]) {
+            cnt += 1
+            k += 4
+        }
+        if cnt >= 8 {
+            return .Some("executes a packed binary blob / shellcode")
+        }
+        hx_pos = idx + 2
+    }
+
+    // 12. open(\s*['"]/(etc/(passwd|shadow|sudoers)|boot/|dev/sd)
+    if bytes_find_str(b, "open(") is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 5)
+        if k < n && (b[k] == '\'' || b[k] == '"') {
+            let rest = b[(k + 1)..n]
+            if bytes_starts_with(rest, "/etc/passwd") || bytes_starts_with(rest, "/etc/shadow") || bytes_starts_with(rest, "/etc/sudoers") || bytes_starts_with(rest, "/boot/") || bytes_starts_with(rest, "/dev/sd") {
+                return .Some("opens a system file for writing")
+            }
+        }
+    }
+
+    // 13. \b(shutdown|reboot|poweroff|halt)\b
+    if has_word_cs(b, "shutdown") || has_word_cs(b, "reboot") || has_word_cs(b, "poweroff") || has_word_cs(b, "halt") {
+        return .Some("powers off the machine")
+    }
+
+    // 14. DROP\s+(TABLE|DATABASE|SCHEMA) (case-sensitive in Python _INLINE_RISKY!)
+    if bytes_find_str(b, "DROP") is .Some(idx) {
+        let after: u64 = skip_ws(b, idx + 4)
+        if after > idx + 4 {
+            let rest = b[after..n]
+            if bytes_starts_with(rest, "TABLE") || bytes_starts_with(rest, "DATABASE") || bytes_starts_with(rest, "SCHEMA") {
+                return .Some("destructive SQL")
+            }
+        }
+    }
+
+    // 15. chmod\s+[0-7]*777\s+/
+    if bytes_find_str(b, "chmod") is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 5)
+        if k > idx + 5 {
+            let mstart: u64 = k
+            while k < n && b[k] >= '0' && b[k] <= '7' { k += 1 }
+            if k >= mstart + 3 && bytes_ends_with(b[mstart..k], "777") {
+                let after: u64 = skip_ws(b, k)
+                if after > k && after < n && b[after] == '/' {
+                    return .Some("world-writable permissions on a system path")
+                }
+            }
+        }
+    }
+
+    // 16. \b(shutil.rmtree|os.remove|unlink)(\s*['"]/(etc|boot|usr|bin|sbin|var/lib)
+    let del_fns: [str; 3] = ["shutil.rmtree(", "os.remove(", "unlink("]
+    for df in del_fns {
+        let dfb: [u8] = df
+        if bytes_find_str(b, df) is .Some(idx) {
+            let k: u64 = skip_ws(b, idx + dfb.len())
+            if k < n && (b[k] == '\'' || b[k] == '"') {
+                let rest = b[(k + 1)..n]
+                if bytes_starts_with(rest, "/etc") || bytes_starts_with(rest, "/boot") || bytes_starts_with(rest, "/usr") || bytes_starts_with(rest, "/bin") || bytes_starts_with(rest, "/sbin") || bytes_starts_with(rest, "/var/lib") {
+                    return .Some("deletes system files")
+                }
+            }
+        }
+    }
+
+    // 17. os.system(\s*['"](sudo\s+)?(mkfs|dd\s+if|shutdown|reboot|init 0)
+    if bytes_find_str(b, "os.system(") is .Some(idx) {
+        let k: u64 = skip_ws(b, idx + 10)
+        if k < n && (b[k] == '\'' || b[k] == '"') {
+            let p: u64 = k + 1
+            if bytes_starts_with(b[p..n], "sudo") {
+                let sp = skip_ws(b, p + 4)
+                if sp > p + 4 { p = sp }
+            }
+            let rest = b[p..n]
+            if bytes_starts_with(rest, "mkfs") || bytes_starts_with(rest, "shutdown") || bytes_starts_with(rest, "reboot") || bytes_starts_with(rest, "init 0") {
+                return .Some("runs a destructive system command")
+            }
+            if bytes_starts_with(rest, "dd") {
+                let after = skip_ws(rest, 2)
+                if after > 2 && bytes_starts_with(rest[after..rest.len()], "if") {
+                    return .Some("runs a destructive system command")
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn inline_code_sev(code: str, ctx: Ctx) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    acc_add(mut acc, .Review, "inline code passed to an interpreter (not statically verifiable)")
+    if check_inline_risky(code) is .Some(why) {
+        acc_add(mut acc, .Risky, why)
+    }
+    let cb: [u8] = code
+    if bytes_contains_str(cb, "__SUBST__") && ctx.net_subst {
+        acc_add(mut acc, .Risky, "executes output fetched from the network")
+    }
+    acc_into_result(move acc)
+}

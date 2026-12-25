@@ -1,0 +1,1878 @@
+namespace shell_classifier
+
+// Package managers, services, disk, network config, boot/kernel/security, subcmd/simple catalog & dispatcher.
+
+priv fn rule_pip(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["-q", "-v", "--verbose", "--disable-pip-version-check", "--no-input", "--isolated", "--require-virtualenv", "--use-feature", "--progress-bar", "--log", "--log-file", "--cache-dir", "--timeout", "--retries", "--global-option", "--cert", "--client-cert", "--proxy", "--exists-action", "--no-color", "--python", "--keyring-provider", "--resume-retries", "--use-deprecated"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    if sub == "install" {
+        if rest.len() > 1 {
+            for i in 1..rest.len() {
+                let a = rest[i]
+                let ab: [u8] = a
+                if bytes_starts_with(ab, "git+") || bytes_starts_with(ab, "hg+") || bytes_starts_with(ab, "svn+") || bytes_starts_with(ab, "bzr+") || bytes_starts_with(ab, "http://") || bytes_starts_with(ab, "https://") || bytes_starts_with(ab, "ftp://") || bytes_starts_with(ab, "file:") {
+                    return (.Review, ["$cmd install from a URL/VCS ($a)"])
+                }
+                if !(ab.len() > 0 && ab[0] == '-') && (str_contains_byte(a, '/') || bytes_ends_with(ab, ".whl") || bytes_ends_with(ab, ".tar.gz") || bytes_ends_with(ab, ".zip")) {
+                    return (.Review, ["$cmd install from a local path/archive ($a)"])
+                }
+                match a {
+                    "-e" | "--editable" | "--target" | "--prefix" | "--root" | "--home" | "--src" | "--platform" | "--abi" | "--implementation" => {
+                        return (.Review, ["$cmd install $a"])
+                    },
+                    _ => (),
+                }
+                if bytes_starts_with(ab, "--index-url") || bytes_starts_with(ab, "--extra-index-url") || bytes_starts_with(ab, "--trusted-host") || bytes_starts_with(ab, "--find-links") || bytes_starts_with(ab, "-i") || bytes_starts_with(ab, "-f") || bytes_starts_with(ab, "--no-index") {
+                    let (lhs, _, _) = partition_eq(a)
+                    return (.Review, ["$cmd install uses a non-default package index ($lhs)"])
+                }
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if sub == "uninstall" { return (.Review, ["$cmd uninstall removes packages"]) }
+    if sub == "config" && rest.len() > 1 {
+        let s0 = rest[1]
+        if s0 == "set" || s0 == "unset" || s0 == "edit" {
+            return (.Review, ["$cmd config $s0 changes pip configuration"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn is_github_shorthand(a: str) -> bool {
+    // ^[\w.-]+/[\w.-]+$
+    let b: [u8] = a
+    let slash: Option<u64> = .None
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '/' {
+            if slash is .Some(_) { return false }
+            slash = .Some(i)
+        } else if !(is_word_byte(c) || c == '.' || c == '-') {
+            return false
+        }
+    }
+    if slash is .Some(si) {
+        return si > 0 && si + 1 < b.len()
+    }
+    false
+}
+
+priv fn rule_npm(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["--prefix", "-p", "--registry", "--cache", "--userconfig", "--globalconfig", "--loglevel", "--otp", "--tag", "--access", "--message", "-m", "--before", "--cafile", "--cert", "--key", "--browser", "--editor", "-w", "--workspace", "--scope", "--depth", "--omit", "--include", "--node-options", "-t", "--preid", "--user-agent", "--fetch-retries", "--fetch-timeout", "--scripts-prepend-node-path", "--install-strategy", "--log", "--logpath"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs_vec = slice_vec_from(rest, 1)
+    let sargs = sargs_vec.view_of()
+    let glob: bool = has_short_flag(sargs, 'g') || slice_contains_str(sargs, "--global")
+    match sub {
+        "install" | "i" | "add" | "isntall" | "update" | "up" | "upgrade" => {
+            if glob { return (.Review, ["$cmd install --global installs system-wide packages"]) }
+            for a in sargs {
+                let ab: [u8] = a
+                if bytes_starts_with(ab, "http://") || bytes_starts_with(ab, "https://") || bytes_starts_with(ab, "git+") || bytes_starts_with(ab, "git://") || bytes_starts_with(ab, "github:") || bytes_starts_with(ab, "gitlab:") || bytes_starts_with(ab, "bitbucket:") || bytes_starts_with(ab, "gist:") {
+                    return (.Review, ["$cmd install from a URL/git repository ($a)"])
+                }
+                if is_github_shorthand(a) {
+                    return (.Review, ["$cmd install from a GitHub shorthand ($a)"])
+                }
+            }
+            return (.NotFlagged, [])
+        },
+        "uninstall" | "remove" | "rm" | "un" => {
+            if glob { return (.Review, ["$cmd uninstall --global removes system-wide packages"]) }
+        },
+        "publish" | "unpublish" | "deprecate" | "owner" | "team" | "access" | "dist-tag" | "profile" | "adduser" | "login" | "logout" | "registry" | "token" => {
+            if sub == "token" && sargs.len() > 0 && sargs[0] == "list" { seg.info.secret = true }
+            return (.Review, ["$cmd $sub changes the registry/account"])
+        },
+        "config" => {
+            if sargs.len() > 1 && sargs[0] == "set" {
+                let k = sargs[1]
+                match k {
+                    "registry" | "prefix" | "globalconfig" | "script-shell" | "cache" | "userconfig" | "cafile" | "strict-ssl" | "proxy" | "https-proxy" | "ignore-scripts" | "location" | "init-module" | "node-options" => {
+                        return (.Review, ["$cmd config set $k changes npm behaviour"])
+                    },
+                    _ => (),
+                }
+            }
+            if sargs.len() > 0 && (sargs[0] == "delete" || sargs[0] == "edit") {
+                let s0 = sargs[0]
+                return (.Review, ["$cmd config $s0"])
+            }
+        },
+        "exec" | "x" | "create" => return (.Review, ["$cmd $sub downloads and runs package code"]),
+        "init" => if sargs.len() > 0 { return (.Review, ["$cmd $sub downloads and runs package code"]) },
+        _ => (),
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_pnpm(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["-C", "--dir", "-w", "--workspace-root", "--filter", "-F", "--filter-prod", "--loglevel", "--reporter", "--use-node-version", "--config-dir", "-r", "--recursive", "--workspace-concurrency", "--sort", "--registry", "--https-proxy", "--proxy", "--no-proxy", "--local-address", "--strict-ssl", "--ca", "--cert", "--key", "--depth", "--parallel"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs_vec = slice_vec_from(rest, 1)
+    let sargs = sargs_vec.view_of()
+    let glob: bool = has_short_flag(sargs, 'g') || slice_contains_str(sargs, "--global")
+    if (sub == "add" || sub == "install" || sub == "i" || sub == "update" || sub == "up" || sub == "upgrade") && glob {
+        return (.Review, ["$cmd add --global installs system-wide packages"])
+    }
+    if sub == "dlx" || sub == "exec" { return (.Review, ["$cmd $sub downloads and runs package code"]) }
+    if sub == "publish" || sub == "unpublish" { return (.Review, ["$cmd $sub changes the registry"]) }
+    if sub == "config" && sargs.len() > 1 && sargs[0] == "set" {
+        let k = sargs[1]
+        match k {
+            "registry" | "global-dir" | "global-bin-dir" | "store-dir" | "script-shell" | "ignore-scripts" => return (.Review, ["$cmd config set $k"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_yarn(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let (rest, _) = split_opts(args, ["--cwd", "-C", "--cache-folder", "--mutex", "--network-timeout", "--proxy", "--https-proxy", "--noproxy", "--registry", "--strict-ssl", "--cafile", "--network-concurrency", "--modules-folder", "--lockfile-folder", "--yarn-file", "--use-yarnrc", "--script-shell"])
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let sargs = slice_vec_from(rest, 1)
+    if sub == "global" && sargs.len() > 0 {
+        let s0 = sargs[0]
+        if s0 == "add" || s0 == "remove" || s0 == "upgrade" || s0 == "uninstall" {
+            return (.Review, ["$cmd global $s0 changes system-wide packages"])
+        }
+    }
+    if sub == "dlx" { return (.Review, ["$cmd dlx downloads and runs package code"]) }
+    match sub {
+        "publish" | "login" | "logout" | "owner" | "tag" | "team" | "token" => return (.Review, ["$cmd $sub changes the registry/account"]),
+        "npm" => {
+            if sargs.len() > 0 {
+                let s0 = sargs[0]
+                return (.Review, ["$cmd npm $s0 changes the registry/account"])
+            }
+            return (.Review, ["$cmd npm changes the registry/account"])
+        },
+        "config" => {
+            if sargs.len() > 1 && sargs[0] == "set" {
+                let k = sargs[1]
+                match k {
+                    "registry" | "prefix" | "globalFolder" | "cache-folder" | "script-shell" | "ignore-scripts" | "yarn-offline-mirror" => return (.Review, ["$cmd config set $k"]),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_bun(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "add" && (has_short_flag(args, 'g') || slice_contains_str(args, "--global")) {
+        return (.Review, ["$cmd add --global installs system-wide packages"])
+    }
+    if sub == "x" || sub == "bunx" || sub == "pub" || sub == "publish" {
+        return (.Review, ["$cmd $sub downloads and runs package code / publishes"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_deno(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+    if sub == "install" || sub == "uninstall" || sub == "publish" {
+        return (.Review, ["deno $sub"])
+    }
+    if ops.len() > 1 {
+        for i in 1..ops.len() {
+            if is_url(ops[i]) {
+                let sev: Verdict = if sub == "run" || sub == "eval" || sub == "serve" || sub == "compile" { .Risky } else { .Review }
+                return (sev, ["deno executes code from a URL"])
+            }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_go(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "install" {
+        for a in args {
+            if str_contains_byte(a, '@') {
+                return (.Review, ["go install fetches and builds a remote module into a global bin dir"])
+            }
+        }
+    }
+    if sub == "env" && slice_contains_str(args, "-w") {
+        return (.Review, ["go env -w persists environment settings"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_gem(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if (sub == "install" || sub == "uninstall" || sub == "update" || sub == "pristine" || sub == "cleanup") && !slice_contains_str(args, "--user-install") && !slice_contains_str(args, "--install-dir") {
+        return (.Review, ["gem $sub changes system gems"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_rustup(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if vec_contains_str(ops, "uninstall") || (vec_contains_str(ops, "self") && vec_contains_str(ops, "update")) {
+        return (.Review, ["rustup uninstall/update"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_dotnet(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    if low.len() >= 2 && low[0] == "tool" && (low[1] == "install" || low[1] == "uninstall" || low[1] == "update") {
+        let s1 = low[1]
+        return (.Review, ["dotnet tool $s1 installs/removes global tools"])
+    }
+    if vec_contains_str(low, "ef") && vec_contains_str(low, "database") {
+        return (if vec_contains_str(low, "drop") { .Risky } else { .Review }, ["dotnet ef database operation"])
+    }
+    if low.len() >= 2 && low[0] == "nuget" && low[1] == "delete" {
+        return (.Review, ["dotnet nuget delete removes a package from the registry"])
+    }
+    if vec_contains_str(low, "user-secrets") {
+        seg.info.secret = true
+        return (.Review, ["dotnet user-secrets accesses secrets"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_migration(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    let joined = join_spaces(low)
+    let jb: [u8] = joined
+
+    let risky_list: Vec<str> = match cmd {
+        "mix" => ["ecto.drop", "ecto.reset"],
+        "rails" | "rake" => ["db:drop", "db:reset", "db:purge", "db:schema:load", "db:structure:load", "db:migrate:reset"],
+        "prisma" => ["migrate reset", "force-reset", "accept-data-loss"],
+        "typeorm" => ["schema:drop"],
+        "sequelize" => ["undo:all"],
+        _ => [],
+    }
+    for v in risky_list {
+        if bytes_contains_str(jb, v) { return (.Risky, ["$cmd $v drops/recreates the database"]) }
+    }
+    let review_list: Vec<str> = match cmd {
+        "mix" => ["ecto.rollback", "ecto.migrate", "ecto.create"],
+        "rails" => ["db:migrate", "db:seed", "db:rollback", "db:environment:set"],
+        "rake" => ["db:migrate", "db:seed", "db:rollback"],
+        "prisma" => ["migrate dev", "migrate deploy", "migrate resolve", "db push"],
+        "alembic" => ["downgrade"],
+        "knex" => ["migrate:rollback", "migrate:down"],
+        "typeorm" => ["migration:revert", "schema:sync"],
+        "sequelize" => ["db:migrate:undo", "db:seed:undo:all"],
+        _ => [],
+    }
+    for v in review_list {
+        if bytes_contains_str(jb, v) {
+            if cmd == "alembic" && v == "downgrade" {
+                // \bdowngrade\s+(\S+\s+)?base\b
+                if find_word_cs_from(jb, "downgrade", 0) is .Some(di) {
+                    if find_word_cs_from(jb, "base", di + 9) is .Some(_) {
+                        return (.Risky, ["alembic downgrade base drops all tables"])
+                    }
+                }
+            }
+            if cmd == "knex" && slice_contains_str(args, "--all") {
+                return (.Risky, ["knex rollback --all undoes every migration"])
+            }
+            return (.Review, ["$cmd $v applies/rolls back schema changes"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_pacman(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    let acc = new_acc()
+    if flag_bits_has(f, 'R') || flag_bits_has(f, 'U') {
+        acc_add(mut acc, .Review, "$cmd -R/-U removes/installs packages")
+    }
+    if flag_bits_has(f, 'S') && !(flag_bits_has(f, 's') || flag_bits_has(f, 'i') || flag_bits_has(f, 'w') || flag_bits_has(f, 'q')) {
+        acc_add(mut acc, .Review, "$cmd -S installs/upgrades packages")
+    }
+    if flag_bits_has(f, 'c') && (flag_bits_has(f, 'S') || flag_bits_has(f, 'Y')) {
+        acc_add(mut acc, .Review, "$cmd cleans the package cache")
+    }
+    if slice_contains_str(args, "--noconfirm") {
+        acc_add(mut acc, .Review, "--noconfirm skips confirmation prompts")
+    }
+    acc_into_result(move acc)
+}
+
+priv fn rule_dpkg(args: [str]) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    let mut_short: bool = flag_bits_has(f, 'i') || flag_bits_has(f, 'r') || flag_bits_has(f, 'P')
+    let ro_short: bool = flag_bits_has(f, 'l') || flag_bits_has(f, 'L') || flag_bits_has(f, 's') || flag_bits_has(f, 'S') || flag_bits_has(f, 'c') || flag_bits_has(f, 'I')
+    if ro_short && !mut_short { return (.NotFlagged, []) }
+    let mut_long: bool = false
+    let has_force: bool = false
+    for a in args {
+        match a {
+            "--install" | "--remove" | "--purge" | "--configure" | "--triggers" | "--unpack" | "--clear-selections" | "--set-selections" | "--forget-old-unavail" | "--remove-avail" | "--update-avail" | "--merge-avail" | "--update-alt" => mut_long = true,
+            _ => (),
+        }
+        if bytes_starts_with(a, "--force") { has_force = true }
+    }
+    if mut_short || mut_long {
+        if has_force {
+            return (if slice_contains_str(args, "--force-all") { .Risky } else { .Review }, ["dpkg --force-* overrides safety checks while installing/removing"])
+        }
+        return (.Review, ["dpkg installs/removes/purges packages"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_rpm(args: [str]) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    if slice_contains_str(args, "--rebuilddb") || slice_contains_str(args, "--initdb") {
+        return (.Risky, ["rpm rebuilds the rpm database"])
+    }
+    if flag_bits_has(f, 'q') || slice_contains_str(args, "-V") { return (.NotFlagged, []) }
+    for a in args {
+        match a {
+            "--query" | "--verify" | "--version" | "--help" | "--showrc" | "--eval" | "--provides" | "--requires" | "--scripts" | "--querytags" => return (.NotFlagged, []),
+            _ => (),
+        }
+    }
+    if flag_bits_has(f, 'i') || flag_bits_has(f, 'U') || flag_bits_has(f, 'F') || flag_bits_has(f, 'e') {
+        return (.Review, ["rpm installs/removes packages"])
+    }
+    for a in args {
+        match a {
+            "--install" | "--upgrade" | "--freshen" | "--erase" | "--reinstall" | "--import" => return (.Review, ["rpm installs/removes packages"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_emerge(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || ab[0] != '-' { return (.Review, ["emerge installs/removes/updates packages"]) }
+        match a {
+            "--search" | "-s" | "--searchdesc" | "-S" | "--info" | "--version" | "--help" | "--list-sets" | "--check-news" | "--regen" | "--metadata" | "--resume" | "--pretend" | "-p" | "--ask" | "-a" | "--verbose" | "-v" | "--quiet" | "-q" | "--color" | "--nospinner" | "--columns" | "--tree" | "--alphabetical" => (),
+            _ => return (.Review, ["emerge installs/removes/updates packages"]),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_conda(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    match sub {
+        "install" | "remove" | "uninstall" | "update" | "upgrade" | "clean" | "init" => return (.Review, ["$cmd $sub"]),
+        "env" => {
+            if ops.len() > 1 {
+                let s1 = to_lower_ascii(ops[1])
+                if s1 == "remove" || s1 == "delete" || s1 == "config" || s1 == "prune" {
+                    let raw1 = ops[1]
+                    return (.Review, ["$cmd env $raw1"])
+                }
+            }
+        },
+        _ => (),
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_uv(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    if sub == "pip" && ops.len() > 1 {
+        return rule_pip(ops.view_of()[1..ops.len()], "uv pip")
+    }
+    if sub == "tool" && ops.len() > 1 {
+        let s1 = to_lower_ascii(ops[1])
+        if s1 == "install" || s1 == "uninstall" || s1 == "run" || s1 == "upgrade" {
+            let raw1 = ops[1]
+            return (.Review, ["uv tool $raw1"])
+        }
+    }
+    if sub == "python" && ops.len() > 1 {
+        let s1 = to_lower_ascii(ops[1])
+        if s1 == "install" || s1 == "uninstall" {
+            let raw1 = ops[1]
+            return (.Review, ["uv python $raw1"])
+        }
+    }
+    if sub == "remove" || sub == "publish" {
+        return (.Review, ["uv $sub"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_pipx(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "install" | "uninstall" | "upgrade" | "reinstall" | "inject" | "uninject" | "run" => (.Review, ["pipx $sub installs/removes/runs global tools"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_tool_mgr(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let low: Vec<str> = Vec.with_capacity(ops.len())
+    for o in ops { low.push(to_lower_ascii(o)) }
+    let l0: str = if low.len() > 0 { low[0].clone() } else { "" }
+    let l1: str = if low.len() > 1 { low[1].clone() } else { "" }
+    if cmd == "poetry" {
+        if l0 == "remove" || l0 == "publish" { return (.Review, ["poetry $l0"]) }
+        if l0 == "self" && (l1 == "add" || l1 == "remove" || l1 == "update" || l1 == "uninstall") {
+            return (.Review, ["poetry self add/remove/update"])
+        }
+    } else if cmd == "pdm" {
+        if l0 == "publish" { return (.Review, ["pdm publish"]) }
+    } else if cmd == "hatch" {
+        if l0 == "publish" { return (.Review, ["hatch publish"]) }
+        if l0 == "python" && (l1 == "install" || l1 == "uninstall") { return (.Review, ["hatch python install/uninstall"]) }
+    } else if cmd == "rye" {
+        if (l0 == "tool" && (l1 == "install" || l1 == "uninstall")) || (l0 == "self" && l1 == "uninstall") {
+            return (.Review, ["rye tool/self install/uninstall"])
+        }
+    } else if cmd == "composer" {
+        if l0 == "global" { return (.Review, ["composer global changes system-wide packages"]) }
+    } else if cmd == "cargo" {
+        match l0 {
+            "install" | "uninstall" | "publish" | "yank" | "owner" | "login" | "logout" => return (.Review, ["cargo $l0"]),
+            _ => (),
+        }
+    } else if cmd == "twine" {
+        if l0 == "upload" { return (.Review, ["twine upload publishes a package"]) }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_nix(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "nix-env" {
+        return if slice_contains_str(args, "-q") || slice_contains_str(args, "--query") { (.NotFlagged, []) } else { (.Review, ["nix-env installs/removes/upgrades packages"]) }
+    }
+    if cmd == "nixos-rebuild" {
+        let sub = first_non_flag(args)
+        match sub {
+            "switch" | "boot" | "test" | "activate" | "install" | "rollback" | "build-vm" | "build-vm-with-bootloader" | "delete-generations" | "dry-activate" => return (.Review, ["nixos-rebuild $sub"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if cmd == "nix-channel" {
+        for a in args {
+            if a == "--add" || a == "--remove" || a == "--update" || a == "--rollback" {
+                return (.Review, ["nix-channel changes subscribed channels"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "nix-collect-garbage" {
+        return if slice_contains_str(args, "-d") || slice_contains_str(args, "--delete-old") { (.Review, ["deletes old generations"]) } else { (.NotFlagged, []) }
+    }
+    if cmd == "nix" {
+        let ops = plain_ops(args)
+        let sub: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+        let sub2: str = if ops.len() > 1 { ops[1].clone() } else { "" }
+        if sub == "profile" && (sub2 == "install" || sub2 == "remove" || sub2 == "upgrade" || sub2 == "rollback" || sub2 == "delete-generations" || sub2 == "restore") {
+            return (.Review, ["nix profile $sub2"])
+        }
+        if sub == "store" && (sub2 == "delete" || sub2 == "gc" || sub2 == "repair" || sub2 == "optimise" || sub2 == "sign") {
+            return (.Review, ["nix store $sub2"])
+        }
+        if sub == "upgrade-nix" { return (.Review, ["nix $sub"]) }
+        if sub == "copy" && slice_contains_str(args, "--to") {
+            seg.info.network = true
+            seg.info.upload = true
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_guix(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "install" | "remove" | "upgrade" | "pull" | "publish" | "deploy" | "system" | "archive" | "pack" | "roll-up" | "delete-generations" | "gc" => (.Review, ["guix $sub"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+// ----------------------------------------------------------------- services
+priv fn rule_svc(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let pos: u64 = if cmd == "service" || cmd == "rc-service" || cmd == "rcctl" { 1 } else { 0 }
+    let verb: str = if ops.len() > pos { to_lower_ascii(ops[pos]) } else { "" }
+    if cmd == "supervisorctl" && verb == "shutdown" { return (.Risky, ["$cmd $verb"]) }
+    if cmd == "launchctl" && (verb == "reboot" || verb == "shutdown" || verb == "halt") { return (.Risky, ["$cmd $verb"]) }
+    let is_rev: bool = match cmd {
+        "service" => match verb { "stop" | "restart" | "reload" | "force-reload" | "condrestart" | "try-restart" => true, _ => false },
+        "supervisorctl" => match verb { "stop" | "restart" | "shutdown" | "reload" | "update" | "reread" | "clear" | "remove" | "add" | "signal" | "kill" => true, _ => false },
+        "pm2" => match verb { "stop" | "restart" | "delete" | "kill" | "flush" | "save" | "resurrect" | "startup" | "reload" | "reset" => true, _ => false },
+        "forever" => match verb { "stop" | "stopall" | "restart" | "restartall" | "clean" | "clear" | "kill" => true, _ => false },
+        "sv" => match verb { "down" | "restart" | "shutdown" | "force-shutdown" | "term" | "kill" | "hup" | "pause" | "t" | "1" | "2" | "x" | "o" | "p" | "c" | "alarm" | "a" | "i" | "q" => true, _ => false },
+        "initctl" => match verb { "stop" | "restart" | "reload" | "emit" => true, _ => false },
+        "launchctl" => match verb { "unload" | "stop" | "restart" | "bootout" | "disable" | "kickstart" | "remove" | "enable" | "load" | "bootstrap" | "submit" | "setenv" | "unsetenv" | "limit" | "attach" | "debug" | "bsexec" | "asuser" => true, _ => false },
+        "rc-service" => match verb { "stop" | "restart" | "zap" | "pause" | "condrestart" | "add" | "delete" => true, _ => false },
+        "rcctl" => match verb { "stop" | "restart" | "reload" | "disable" | "enable" | "set" | "reset" => true, _ => false },
+        "svcadm" => match verb { "disable" | "restart" | "refresh" | "clear" | "restore" | "enable" => true, _ => false },
+        _ => false,
+    }
+    if is_rev { return (.Review, ["$cmd $verb changes service state"]) }
+    (.NotFlagged, [])
+}
+
+priv fn rule_svc_flags(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    if flag_bits_has(f, 'd') || flag_bits_has(f, 'r') || flag_bits_has(f, 'k') || flag_bits_has(f, 'h') || flag_bits_has(f, 't') || flag_bits_has(f, 'p') || flag_bits_has(f, 'x') {
+        return (.Review, ["$cmd stops/restarts a service"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_chkc(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if cmd == "chkconfig" && (slice_contains_str(args, "--list") || ops.len() == 0) { return (.NotFlagged, []) }
+    if cmd == "rc-update" && !(vec_contains_str(ops, "add") || vec_contains_str(ops, "del") || vec_contains_str(ops, "delete")) {
+        return (.NotFlagged, [])
+    }
+    (.Review, ["$cmd changes boot-time service configuration"])
+}
+
+priv fn rule_webserver(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let sig = to_lower_ascii(opt_value(args, ["-s", "--signal", "-k"]) ?? "")
+    let hit: str = match sig {
+        "stop" | "quit" | "reload" | "reopen" | "graceful" | "graceful-stop" | "restart" => sig,
+        _ => "",
+    }
+    if hit.len() == 0 {
+        for a in plain_ops(args) {
+            let la = to_lower_ascii(a)
+            if la == "stop" || la == "restart" || la == "graceful-stop" || la == "graceful" || la == "reload" {
+                hit = la
+                break
+            }
+        }
+    }
+    if hit.len() > 0 { (.Review, ["$cmd $hit"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_caddy(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "stop" || sub == "reload" || sub == "restart" { return (.Review, ["caddy $sub"]) }
+    if sub == "environ" {
+        seg.info.secret = true
+        return (.Review, ["prints environment variables"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_rndc(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "stop" | "halt" | "freeze" | "thaw" | "flush" | "reconfig" | "reload" => (.Review, ["rndc $sub"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+// --------------------------------------------------------------------- disk
+priv fn rule_fsck(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    for a in args {
+        if is_block_device(a) {
+            for x in args {
+                match x {
+                    "-y" | "-f" | "--force" | "-a" | "-p" | "--preen" | "--yes" | "-L" | "--repair" | "-M" | "--enable_repair" | "-r" | "--assume-yes" => {
+                        return (.Risky, ["$cmd repairs raw block device $a with force/repair flags"])
+                    },
+                    _ => (),
+                }
+            }
+            return (.Review, ["$cmd checks/repairs raw block device $a"])
+        }
+    }
+    (.Review, ["$cmd checks/repairs a filesystem"])
+}
+
+priv fn rule_parted_like(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let flags: Vec<str> = []
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() > 0 && ab[0] == '-' { flags.push(a.clone()) }
+    }
+    if cmd == "parted" {
+        if slice_contains_str(args, "-l") || slice_contains_str(args, "--list") { return (.NotFlagged, []) }
+        if ops.len() == 0 { return (.Review, ["opens parted interactively"]) }
+        let verb: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+        if verb == "print" || verb == "version" || verb == "help" || verb == "unit" { return (.NotFlagged, []) }
+        if verb.len() == 0 { return (.Review, ["opens a disk for interactive partition editing"]) }
+        return (.Risky, ["parted $verb modifies the partition table"])
+    }
+    for fl in flags {
+        match fl {
+            "-z" | "--zap" | "-Z" | "--zap-all" | "-R" | "--replicate" | "-o" | "--clear" | "-B" | "--backup" | "-O" | "--backup-to-file" | "--mbrtogpt" => {
+                return (.Risky, ["$cmd zaps/overwrites the partition table"])
+            },
+            _ => (),
+        }
+    }
+    if flags.len() > 0 && ops.len() <= 1 {
+        let all_ro: bool = true
+        for fl in flags {
+            match fl {
+                "-l" | "--list" | "-d" | "--dump" | "-p" | "--print" | "-h" | "--help" | "-v" | "--version" | "-n" | "--no-act" | "--show-size" | "--show-geometry" | "--list-types" | "-g" | "-T" | "-i" | "--info" | "--verify" | "-V" | "/help" | "-?" | "--usage" | "--summary" | "--show-ptable" | "-s" | "--script" | "-m" | "--machine" | "--get-first-lba" | "--get-last-lba" | "--get-alignment" | "--invalidate" => (),
+                _ => { all_ro = false; break },
+            }
+        }
+        if all_ro { return (.NotFlagged, []) }
+    }
+    if flags.len() == 0 && ops.len() == 1 {
+        return (.Review, ["$cmd opens a disk for interactive partition editing"])
+    }
+    (.Review, ["$cmd modifies the partition table"])
+}
+
+priv fn rule_wipefs(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "-a" | "--all" | "-o" | "--offset" | "-t" | "--types" | "-f" | "--force" => return (.Risky, ["wipefs wipes filesystem signatures from a device"]),
+            _ => (),
+        }
+        if bytes_starts_with(a, "--offset=") || bytes_starts_with(a, "--types=") {
+            return (.Risky, ["wipefs wipes filesystem signatures from a device"])
+        }
+    }
+    if slice_contains_str(args, "-d") || slice_contains_str(args, "--output") || slice_contains_str(args, "--backup") {
+        return (.Review, ["wipefs writes a backup file"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_nvme(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "format" | "sanitize" | "fw-download" | "fw-commit" | "fw-activate" | "delete-ns" | "create-ns" | "attach-ns" | "detach-ns" | "virt-mgmt" | "vmgmt" | "namespace-management" => (.Risky, ["nvme $sub destroys/changes device data"]),
+        "reset" | "write" | "write-zeroes" | "compare" | "dsm" | "flush" | "resv-register" | "resv-acquire" | "resv-release" | "set-property" | "security-send" => (.Review, ["nvme $sub changes device state"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_hdparm(args: [str]) -> (Verdict, Vec<str>) {
+    let all_read: bool = true
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || ab[0] != '-' { continue }
+        if bytes_starts_with(ab, "--security-") || bytes_starts_with(ab, "--sanitize-") {
+            if a != "--security-help" {
+                return (.Risky, ["hdparm erases/secures/rewrites the disk"])
+            }
+        }
+        match a {
+            "--write-sector" | "--fwdownload" | "--dco-restore" | "--make-bad-sector" | "--yes-i-know-what-i-am-doing" | "--set-sector-size" => {
+                return (.Risky, ["hdparm erases/secures/rewrites the disk"])
+            },
+            "-I" | "--identify" | "-i" | "--info" | "-t" | "--timing" | "-T" | "--timing-cache" | "-C" | "--check-power-mode" | "-v" | "--verbose" | "--version" | "-V" | "--help" | "-h" | "-g" | "--geometry" | "-H" | "--dco-identify" | "-J" | "--dco" | "--fibmap" | "-N" | "--sector-count" | "--fwrev" | "--id" | "--dumpid" | "--security-help" | "--read-sector" => (),
+            _ => all_read = false,
+        }
+    }
+    if all_read { (.NotFlagged, []) } else { (.Review, ["hdparm changes drive settings"]) }
+}
+
+priv fn rule_fio(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        if bytes_contains_str(ab, "/dev/") && !bytes_starts_with(ab, "/dev/null") && !bytes_starts_with(ab, "/dev/zero") && !bytes_starts_with(ab, "/dev/urandom") {
+            return (.Risky, ["fio benchmark targets a raw device"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_badblocks(args: [str]) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    if flag_bits_has(f, 'w') { return (.Risky, ["badblocks -w writes test patterns to the device (destructive)"]) }
+    if flag_bits_has(f, 'n') { return (.Review, ["badblocks -n performs a non-destructive read-write test"]) }
+    (.NotFlagged, [])
+}
+
+priv fn rule_cryptsetup(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    match sub {
+        "luksFormat" | "format" | "luksErase" | "erase" | "luksKillSlot" | "reencrypt" | "luksHeaderRestore" | "resize" | "encrypt" => (.Risky, ["cryptsetup $sub destroys/changes encrypted data or keys"]),
+        "luksAddKey" | "luksRemoveKey" | "token" | "luksUUID" | "setkey" | "convert" | "refresh" => (.Review, ["cryptsetup $sub changes key material"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_mdadm(args: [str]) -> (Verdict, Vec<str>) {
+    let has_rev: bool = false
+    for a in args {
+        match a {
+            "--create" | "-C" | "--build" | "-B" | "--zero-superblock" | "-Z" | "--stop" | "-S" | "--remove" | "-r" | "--fail" | "-f" | "--grow" | "-G" => return (.Risky, ["mdadm destroys/stops/reshapes an array"]),
+            "--assemble" | "-A" | "--add" | "-a" | "--re-add" | "--manage" | "--incremental" | "-I" | "--run" | "--rebuild" | "--update" | "-U" => has_rev = true,
+            _ => (),
+        }
+    }
+    if has_rev { (.Review, ["mdadm changes array membership/state"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_lvm(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let sub = if cmd != "lvm" { cmd.clone() } else { first_non_flag(args) }
+    match sub {
+        "pvremove" | "vgremove" | "lvremove" | "lvreduce" => (.Risky, ["$sub destroys LVM objects"]),
+        "pvcreate" | "vgcreate" | "lvcreate" | "pvmove" | "lvextend" | "lvresize" | "vgextend" | "vgreduce" | "pvresize" | "lvconvert" | "lvchange" | "vgchange" | "pvchange" | "lvrename" | "vgrename" | "vgsplit" | "vgmerge" | "vgexport" | "vgimport" | "pvck" | "vgck" | "lvmetad" | "lvmdiskscan" => (.Review, ["$sub changes LVM layout"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_btrfs_zfs(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { ops[0].clone() } else { "" }
+    if cmd == "zfs" {
+        if sub == "destroy" { return (.Risky, ["zfs destroy deletes datasets/snapshots"]) }
+        match sub {
+            "create" | "mount" | "unmount" | "set" | "inherit" | "rename" | "upgrade" | "rollback" | "share" | "unshare" | "promote" | "allow" | "unallow" | "key" | "load-key" | "change-key" | "recv" | "receive" | "hold" | "release" => return (.Review, ["zfs $sub"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if cmd == "zpool" {
+        if sub == "destroy" || sub == "labelclear" || sub == "clear" || sub == "reguid" {
+            return (.Risky, ["zpool $sub destroys pool metadata/data"])
+        }
+        match sub {
+            "create" | "replace" | "attach" | "detach" | "remove" | "add" | "export" | "import" | "online" | "offline" | "trim" | "upgrade" | "set" | "split" | "initialize" | "checkpoint" | "resilver" | "sync" => return (.Review, ["zpool $sub changes pool state"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    let joined = to_lower_ascii(join_spaces(ops))
+    let jb: [u8] = joined
+    if bytes_contains_str(jb, "filesystem delete") || bytes_contains_str(jb, "device delete") || bytes_contains_str(jb, "device remove") || bytes_contains_str(jb, "subvolume delete") {
+        return (.Risky, ["btrfs deletes a device/subvolume/filesystem"])
+    }
+    let btrfs_rev: [str; 13] = ["check --repair", "rescue", "balance", "replace", "device add", "filesystem resize", "subvolume create", "subvolume snapshot", "property set", "qgroup", "quota", "receive", "transform"]
+    for v in btrfs_rev {
+        if bytes_contains_str(jb, v) { return (.Review, ["btrfs changes filesystem layout/state"]) }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_dmsetup(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "remove_all" || sub == "remove-all" { return (.Risky, ["dmsetup remove_all removes all device-mapper devices"]) }
+    match sub {
+        "remove" | "create" | "rename" | "load" | "suspend" | "resume" | "reload" | "clear" | "mknodes" | "message" | "wipe_table" => (.Review, ["dmsetup $sub"]),
+        _ => (.NotFlagged, []),
+    }
+}
+
+priv fn rule_partx(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "-d" || a == "--delete" || a == "-a" || a == "--add" || a == "-u" || a == "--update" {
+            return if cmd == "kpartx" { (.Review, ["kpartx adds/removes partition mappings"]) } else { (.Review, ["partx adds/removes/updates partition mappings"]) }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_multipath(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "mpathconf" { return (.Review, ["configures multipath"]) }
+    for a in args {
+        match a {
+            "-f" | "-F" | "-r" | "-B" | "-D" | "-w" | "--remove" | "--flush" | "--reassign" | "-d" | "--remove-whole-maps" => return (.Review, ["multipath removes/flushes device maps"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_iscsiadm(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "--login" | "-l" | "--logout" | "-u" | "--new" | "--delete" | "--update" | "-o" | "--op" => return (.Review, ["changes iSCSI sessions/nodes"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_xfs_db(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "-x" | "-c" | "-i" | "-l" | "-f" | "-p" | "--write" | "--execute" | "--command" | "--interpreter" | "--log" | "--file" => return (.Review, ["xfs_db in write/modify mode"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_debugfs(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "-w" | "-R" | "-c" | "-D" | "--write" | "--request" | "--command" => return (.Review, ["debugfs in write mode"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_blockdev(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        if bytes_starts_with(ab, "--setro") || bytes_starts_with(ab, "--setrw") || bytes_starts_with(ab, "--flushbufs") || bytes_starts_with(ab, "--rereadpt") || bytes_starts_with(ab, "--zone-reset") || bytes_starts_with(ab, "--setfra") {
+            return (.Review, ["blockdev changes block device state"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_tune2fs(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a != "-l" && a != "--list" && !is_block_device(a) {
+            return (.Review, ["tune2fs changes ext filesystem parameters"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_sdparm(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "--save" || a == "--clear" || a == "-S" || a == "-C" {
+            return (.Review, ["sdparm saves/clears SCSI mode page settings"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_qemu_img(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "resize" || sub == "rebase" || sub == "commit" || sub == "amend" || sub == "strip" {
+        return (.Review, ["qemu-img $sub rewrites a disk image"])
+    }
+    if sub == "bitmap" {
+        for a in args {
+            if a == "add" || a == "remove" || a == "clear" || a == "enable" || a == "disable" || a == "merge" {
+                return (.Review, ["qemu-img bitmap changes dirty bitmaps"])
+            }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+// ------------------------------------------------------------ network config
+priv fn rule_ip(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    for o in plain_ops(args) {
+        match o {
+            "add" | "del" | "delete" | "set" | "change" | "replace" | "flush" | "exec" | "attach" | "detach" | "create" | "destroy" | "move" | "rename" | "modify" | "update" | "netns" => {
+                return (.Review, ["$cmd changes network configuration"])
+            },
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_ifconfig(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if cmd == "iwpriv" {
+        return if ops.len() >= 3 { (.Review, ["iwpriv changes wireless driver parameters"]) } else { (.NotFlagged, []) }
+    }
+    if ops.len() > 1 { return (.Review, ["$cmd changes interface configuration"]) }
+    for o in ops {
+        if str_contains_byte(o, '=') || str_contains_byte(o, ':') || str_contains_byte(o, '/') {
+            return (.Review, ["$cmd changes interface configuration"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_ethtool(args: [str]) -> (Verdict, Vec<str>) {
+    let has_rev: bool = false
+    for a in args {
+        if a == "-E" || a == "-f" || a == "--flash" || a == "--eeprom-write" {
+            return (.Risky, ["ethtool writes firmware/EEPROM"])
+        }
+        match a {
+            "-s" | "-G" | "-A" | "-C" | "-K" | "-L" | "-U" | "-X" | "-N" | "-w" | "-Z" => has_rev = true,
+            _ => {
+                let ab: [u8] = a
+                if bytes_starts_with(ab, "--change") || bytes_starts_with(ab, "--set-") || bytes_starts_with(ab, "--adjust") {
+                    has_rev = true
+                }
+            },
+        }
+    }
+    if has_rev { (.Review, ["ethtool changes device settings"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_iw(args: [str]) -> (Verdict, Vec<str>) {
+    for o in plain_ops(args) {
+        match o {
+            "connect" | "disconnect" | "set" | "join" | "leave" | "add" | "del" | "delete" | "mesh" | "offchannel" | "roc" | "nan" | "ppet" | "auth" | "assoc" | "disassoc" | "switch" | "flush" | "trigger" | "ibss" => {
+                return (.Review, ["iw changes wireless interface configuration"])
+            },
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_brctl(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if ops.len() > 0 {
+        match ops[0] {
+            "show" | "showmacs" | "showstp" | "help" | "version" => return (.NotFlagged, []),
+            _ => (),
+        }
+    }
+    (.Review, ["brctl changes bridge configuration"])
+}
+
+priv fn is_ipt_read_flag(a: str) -> bool {
+    match a {
+        "-L" | "--list" | "-S" | "--list-rules" | "-V" | "--version" | "-h" | "--help" | "-nvL" | "-nL" | "-vL" | "-xL" | "-Ln" | "-Lvn" | "-Vn" | "--line-numbers" | "-t" | "--table" | "filter" | "nat" | "mangle" | "raw" | "security" => return true,
+        _ => (),
+    }
+    let b: [u8] = a
+    if b.len() > 1 && b[0] == '-' {
+        for i in 1..b.len() {
+            let c: u8 = b[i]
+            if c != 'n' && c != 'v' && c != 'x' && c != 'l' && c != 'L' && c != 'S' && c != 'h' && c != 'V' {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn rule_firewall(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let cb: [u8] = cmd
+    if bytes_starts_with(cb, "iptables") || bytes_starts_with(cb, "ip6tables") || bytes_starts_with(cb, "ebtables") || bytes_starts_with(cb, "arptables") {
+        if args.len() > 0 {
+            let all_ro: bool = true
+            for a in args {
+                if !is_ipt_read_flag(a) { all_ro = false; break }
+            }
+            if all_ro { return (.NotFlagged, []) }
+        }
+        return (.Review, ["$cmd changes firewall rules"])
+    }
+    if cmd == "nft" {
+        let ops = plain_ops(args)
+        if ops.len() > 0 {
+            match ops[0] {
+                "list" | "describe" | "json" | "echo" | "export" => return (.NotFlagged, []),
+                _ => (),
+            }
+        }
+        return (.Review, ["nft changes firewall ruleset"])
+    }
+    if cmd == "ufw" {
+        let ops = plain_ops(args)
+        if ops.len() == 0 { return (.NotFlagged, []) }
+        match ops[0] {
+            "status" | "show" | "app" | "version" | "help" => return (.NotFlagged, []),
+            _ => {
+                let s0 = ops[0]
+                return (.Review, ["ufw $s0"])
+            },
+        }
+    }
+    if cmd == "firewall-cmd" {
+        let any_dd: bool = false
+        let any_w: bool = false
+        for a in args {
+            let ab: [u8] = a
+            if bytes_starts_with(ab, "--") { any_dd = true }
+            if bytes_starts_with(ab, "--add-") || bytes_starts_with(ab, "--remove-") || bytes_starts_with(ab, "--new-") || bytes_starts_with(ab, "--delete-") || bytes_starts_with(ab, "--change-") || bytes_starts_with(ab, "--forward-") || bytes_starts_with(ab, "--rich-rule") || bytes_starts_with(ab, "--set-default-zone") || bytes_starts_with(ab, "--lockdown-on") || bytes_starts_with(ab, "--panic-on") || bytes_starts_with(ab, "--direct") || bytes_starts_with(ab, "--reload") || bytes_starts_with(ab, "--complete-reload") || bytes_starts_with(ab, "--runtime-to-permanent") {
+                any_w = true
+            }
+        }
+        if !any_dd { return (.NotFlagged, []) }
+        return if any_w { (.Review, ["firewall-cmd changes firewall configuration"]) } else { (.NotFlagged, []) }
+    }
+    if cmd == "ipset" {
+        let ops = plain_ops(args)
+        if ops.len() == 0 { return (.NotFlagged, []) }
+        match ops[0] {
+            "list" | "save" | "help" | "version" => return (.NotFlagged, []),
+            _ => {
+                let s0 = ops[0]
+                return (.Review, ["ipset $s0"])
+            },
+        }
+    }
+    if cmd == "conntrack" {
+        for a in args {
+            if a == "-D" || a == "--delete" || a == "-F" || a == "--flush" || a == "-I" || a == "--create" {
+                return (.Review, ["conntrack deletes/flushes connection tracking entries"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    let ops = plain_ops(args)
+    if ops.len() > 0 {
+        match ops[0] {
+            "status" | "show" | "list" | "version" | "help" | "print" => return (.NotFlagged, []),
+            _ => (),
+        }
+    }
+    (.Review, ["$cmd changes firewall rules"])
+}
+
+priv fn rule_sysctl(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "-w" || a == "--write" || a == "-p" || a == "--load" || a == "--system" {
+            return (.Review, ["sysctl changes kernel parameters"])
+        }
+        let ab: [u8] = a
+        if !(ab.len() > 0 && ab[0] == '-') && str_contains_byte(a, '=') {
+            return (.Review, ["sysctl changes kernel parameters"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_hostname(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "hostnamectl" {
+        for a in args {
+            if bytes_starts_with(a, "set-") { return (.Review, ["hostnamectl changes host identity"]) }
+        }
+        return (.NotFlagged, [])
+    }
+    let ops = plain_ops(args)
+    if ops.len() > 0 {
+        for a in args {
+            match a {
+                "-I" | "-i" | "-f" | "-d" | "-s" | "-y" | "-a" | "-A" | "-F" => return (.NotFlagged, []),
+                _ => (),
+            }
+        }
+        return (.Review, ["sets the system hostname"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_wg(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "wg-quick" {
+        for a in args {
+            if a == "up" || a == "down" || a == "save" { return (.Review, ["wg-quick $a"]) }
+        }
+        return (.NotFlagged, [])
+    }
+    for a in args {
+        if a == "set" || a == "addconf" || a == "setconf" || a == "syncconf" {
+            return (.Review, ["wg changes WireGuard interface configuration"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_networkctl(args: [str]) -> (Verdict, Vec<str>) {
+    for a in plain_ops(args) {
+        match to_lower_ascii(a) {
+            "up" | "down" | "renew" | "reconfigure" | "reload" | "delete" | "forcerenew" => return (.Review, ["networkctl changes link state"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_resolvectl(args: [str]) -> (Verdict, Vec<str>) {
+    for a in plain_ops(args) {
+        match to_lower_ascii(a) {
+            "dns" | "domain" | "default-gateway" | "flush-caches" | "reset-statistics" | "revert" | "dnssec" | "dnsovertls" | "ntas" => return (.Review, ["changes DNS resolver configuration"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_wpa_cli(args: [str]) -> (Verdict, Vec<str>) {
+    for a in plain_ops(args) {
+        match to_lower_ascii(a) {
+            "reconfigure" | "save_config" | "disconnect" | "reload" | "terminate" | "remove_network" | "add_network" | "set_network" | "enable_network" | "disable_network" | "reassociate" | "set" => return (.Review, ["wpa_cli changes wireless configuration"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_chrony(args: [str]) -> (Verdict, Vec<str>) {
+    for a in plain_ops(args) {
+        match to_lower_ascii(a) {
+            "makestep" | "offline" | "online" | "settime" | "shutdown" | "restart" | "reconfigure" | "trim" | "refresh" | "cycle" => return (.Review, ["changes chrony time synchronisation"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_netplan(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "try" || sub == "apply" || sub == "create" || sub == "set" {
+        return (.Review, ["netplan applies network configuration"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_ssh_misc(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "ssh-keygen" {
+        if opt_value(args, ["-f"]) is .Some(f) {
+            let (sv, why) = write_target_sev(f)
+            return if why.len() > 0 { (sv, [why]) } else { (sv, []) }
+        }
+    }
+    (.NotFlagged, [])
+}
+
+// ------------------------------------------------------------ boot/kernel
+priv fn rule_boot(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "efibootmgr" {
+        for a in args {
+            match a {
+                "-c" | "--create" | "-b" | "--bootnum" | "-B" | "--delete-bootnum" | "-o" | "--bootorder" | "-O" | "--delete-bootorder" | "-a" | "--active" | "-A" | "--inactive" | "-t" | "--timeout" | "-T" | "--delete-timeout" | "-e" | "--edd" | "-g" | "--gpt" => return (.Review, ["efibootmgr changes boot entries"]),
+                _ => (),
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "bootctl" {
+        let sub = first_non_flag(args)
+        match sub {
+            "install" | "update" | "remove" | "random-seed" | "set-default" | "set-timeout" | "set-oneshot" | "set-timeout-oneshot" | "unlink" | "cleanup" | "reenable" | "reboot" => return (.Review, ["bootctl $sub changes the boot loader"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if cmd == "mokutil" {
+        for a in args {
+            match a {
+                "--import" | "--delete" | "--revoke-import" | "--reset" | "--export" | "--sbat-revoke" | "--set-verbosity" => return (.Review, ["mokutil changes secure boot keys"]),
+                _ => (),
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "sbctl" {
+        let sub = first_non_flag(args)
+        match sub {
+            "sign" | "create-keys" | "enroll-keys" | "remove-keys" | "reset" | "rotate-keys" | "import-enrolled-keys" => return (.Review, ["sbctl $sub changes secure boot state"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if cmd == "dkms" {
+        let sub = first_non_flag(args)
+        match sub {
+            "add" | "build" | "install" | "uninstall" | "remove" | "autoinstall" | "mkdeb" | "mkrpm" | "mktarball" => return (.Review, ["dkms $sub changes kernel modules"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    if cmd == "kubeadm" {
+        let sub = first_non_flag(args)
+        match sub {
+            "init" | "join" | "upgrade" | "reset" | "token" => return (.Review, ["kubeadm $sub changes the cluster"]),
+            _ => return (.NotFlagged, []),
+        }
+    }
+    (.Review, ["$cmd changes boot configuration"])
+}
+
+priv fn rule_selinux(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "apparmor_parser" {
+        for a in args {
+            if a == "-r" || a == "--replace" || a == "-R" || a == "--remove" || a == "-a" || a == "--add" {
+                return (.Review, ["apparmor_parser changes loaded profiles"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    (.Review, ["$cmd changes SELinux/AppArmor policy"])
+}
+
+priv fn rule_auditctl(args: [str]) -> (Verdict, Vec<str>) {
+    if args.len() == 0 { return (.NotFlagged, []) }
+    let all_ro: bool = true
+    let has_del: bool = false
+    for a in args {
+        match a {
+            "-l" | "--list" | "-s" | "--status" | "-v" | "--version" | "-h" | "--help" => (),
+            "-D" | "--delete-all" | "-d" | "--delete" | "-W" | "--delete-watch" => { all_ro = false; has_del = true },
+            _ => {
+                if !(bytes_starts_with(a, "-c") || bytes_starts_with(a, "--check")) { all_ro = false }
+            },
+        }
+    }
+    if all_ro { return (.NotFlagged, []) }
+    if has_del { return (.Review, ["auditctl removes audit rules/watches"]) }
+    (.Review, ["auditctl adds/changes audit rules"])
+}
+
+priv fn rule_logs(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "dmesg" {
+        for a in args {
+            if a == "-C" || a == "-c" || a == "--clear" || a == "--read-clear" {
+                return (.Review, ["clears the kernel ring buffer"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "journalctl" {
+        for a in args {
+            let ab: [u8] = a
+            if bytes_starts_with(ab, "--vacuum") || bytes_starts_with(ab, "--rotate") || bytes_starts_with(ab, "--flush") || bytes_starts_with(ab, "--setup-machine") || bytes_starts_with(ab, "--sync") || bytes_starts_with(ab, "--relinquish-var") {
+                return (.Review, ["deletes/rotates journal logs or changes journal state"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if slice_contains_str(args, "-f") || slice_contains_str(args, "--force") {
+        return (.Review, ["forces log rotation"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_bleachbit(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "-c" | "--clean" | "-s" | "--shred" | "-o" | "--overwrite" | "--wipe-free-space" | "--delete" => return (.Review, ["bleachbit deletes/shreds files"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_alt(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() == 0 || ab[0] != '-' { continue }
+        match a {
+            "--display" | "--list" | "--query" | "--get-selections" | "--get-symlinks" | "--help" | "--version" | "-h" | "-v" => (),
+            _ => return (.Review, ["update-alternatives changes system symlinks"]),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_clock(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "date" {
+        if slice_contains_str(args, "-s") || slice_contains_str(args, "--set") || has_short_flag(args, 's') {
+            return (.Review, ["sets the system clock"])
+        }
+        return (.NotFlagged, [])
+    }
+    for a in args {
+        match a {
+            "-w" | "--systohc" | "-s" | "--hctosys" | "--set" | "-a" | "--adjust" | "--systz" | "-z" => return (.Review, ["sets the hardware/system clock"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_trust(args: [str]) -> (Verdict, Vec<str>) {
+    let sub = first_non_flag(args)
+    if sub == "anchor" || sub == "extract" { (.Review, ["adds/removes trusted CA certificates"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_certutil(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "-A" | "-D" | "-E" | "-X" | "-C" | "-G" | "-M" | "-F" | "-R" | "-S" | "-B" => return (.Review, ["modifies the NSS certificate database"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_certbot(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let hit: bool = false
+    for a in args {
+        let ab: [u8] = a
+        let is_hook: bool = bytes_starts_with(ab, "--deploy-hook") || bytes_starts_with(ab, "--pre-hook") || bytes_starts_with(ab, "--post-hook") || bytes_starts_with(ab, "--renew-hook")
+        if is_hook {
+            hit = true
+            let (_, has_eq, v) = partition_eq(a)
+            if has_eq && v.len() > 0 {
+                let r = analyze(v, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "certbot hook: ")
+            }
+        } else {
+            match a {
+                "--nginx" | "--apache" | "--haproxy" | "--caddy" | "--webroot" | "--standalone" | "--manual" | "--revoke" | "--delete" => hit = true,
+                _ => (),
+            }
+        }
+    }
+    if hit { (.Review, ["certbot changes web server configuration / hooks"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_acme(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        match a {
+            "--install" | "--install-cert" | "--remove" | "--revoke" | "--uninstall" | "--set-default-ca" | "--update" | "--upgrade" => return (.Review, ["acme.sh installs/removes certificates or changes CA settings"]),
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_softwareupdate(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "-i" || a == "--install" || a == "-d" || a == "--download" {
+            return (.Review, ["installs system updates"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_ansible_vault(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "decrypt" || a == "view" || a == "rekey" {
+            return (.Review, ["decrypts/views vault secrets"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_backup(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    let sub: str = if ops.len() > 0 { to_lower_ascii(ops[0]) } else { "" }
+    let sub2: str = if ops.len() > 1 { to_lower_ascii(ops[1]) } else { "" }
+    if cmd == "timeshift" {
+        if sub == "restore" || sub == "delete" || sub == "uninstall" {
+            return (.Review, ["timeshift $sub restores/deletes snapshots"])
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "borg" {
+        if sub == "key" && (sub2 == "remove" || sub2 == "change-passphrase-lost") {
+            return (.Risky, ["removes the borg repository key (data becomes unreadable)"])
+        }
+        if sub == "key" && (sub2 == "export" || sub2 == "import" || sub2 == "change-passphrase" || sub2 == "passwd") {
+            seg.info.secret = true
+            return (.Review, ["exports/changes the borg repository key"])
+        }
+        if sub == "delete" || sub == "prune" || sub == "recreate" || sub == "compact" {
+            return (.Review, ["borg $sub"])
+        }
+    }
+    if cmd == "restic" {
+        if sub == "key" && sub2 == "remove" { return (.Risky, ["removes a restic repository key"]) }
+        if sub == "key" && (sub2 == "passwd" || sub2 == "export" || sub2 == "add") {
+            seg.info.secret = true
+            return (.Review, ["changes restic keys"])
+        }
+        if sub == "forget" || sub == "prune" || sub == "restore" || sub == "migrate" || sub == "rewrite" || sub == "recover" {
+            return (.Review, ["restic $sub"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_bare_metal(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if cmd == "mas" {
+        if ops.len() > 0 {
+            let s0 = to_lower_ascii(ops[0])
+            if s0 == "install" || s0 == "uninstall" || s0 == "purchase" || s0 == "reset" {
+                return (.Review, ["mas $s0 installs/uninstalls App Store apps"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "installer" {
+        if slice_contains_str(args, "-pkg") || bytes_contains_str(join_slice(args, " "), "-pkg") {
+            return (.Review, ["installs a macOS package"])
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "virt-customize" {
+        for a in args {
+            match a {
+                "--run" | "--run-command" | "--firstboot" | "--firstboot-command" | "--upload" | "--write" | "--mkdir" | "--delete" | "--edit" | "--append-line" | "--hostname" | "--install" | "--update" | "--timezone" | "--root-password" | "--ssh-inject" | "--password" | "--remove" | "--link" => return (.Review, ["virt-customize modifies a virtual machine image"]),
+                _ => (),
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    (.Review, ["$cmd modifies a virtual machine/image"])
+}
+
+priv fn rule_fuser(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "-k" || a == "--kill" || a == "-K" || a == "-S" || a == "-t" || bytes_starts_with(a, "-SIG") {
+            return (.Review, ["kills processes using a file/resource (fuser -k)"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_pacman_key(args: [str]) -> (Verdict, Vec<str>) {
+    if args.len() == 0 { return (.NotFlagged, []) }
+    let has_ro: bool = false
+    let has_wr: bool = false
+    for a in args {
+        match a {
+            "-l" | "--list-keys" | "--list-sigs" | "-f" | "--finger" | "--export" | "--export-secret-keys" | "-h" | "--help" | "-v" | "--version" => has_ro = true,
+            "--init" | "--populate" | "--add" | "--recv" | "--recv-keys" | "--refresh-keys" | "-d" | "--delete" | "--edit-key" | "--lsign-key" | "--updatedb" | "--import" | "--import-tx" | "--receive" | "-r" | "--reorder" => has_wr = true,
+            _ => (),
+        }
+    }
+    if has_ro && !has_wr { return (.NotFlagged, []) }
+    (.Review, ["pacman-key modifies the pacman keyring"])
+}
+
+priv fn rule_makepkg(args: [str]) -> (Verdict, Vec<str>) {
+    let f = flag_chars(args)
+    if flag_bits_has(f, 'i') || flag_bits_has(f, 's') || flag_bits_has(f, 'r') || flag_bits_has(f, 'R') || flag_bits_has(f, 'u') {
+        return (.Review, ["makepkg installs packages / build dependencies"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_openvpn(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "--mktun" || a == "--rmtun" { return (.Review, ["creates/removes a tun/tap device"]) }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_route(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        if a == "add" || a == "del" || a == "delete" || a == "flush" || a == "replace" || a == "change" {
+            return (.Review, ["route changes the routing table"])
+        }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn rule_xhost(args: [str]) -> (Verdict, Vec<str>) {
+    for a in args {
+        let ab: [u8] = a
+        if ab.len() > 0 && ab[0] == '+' { return (.Review, ["xhost + disables X access control"]) }
+    }
+    (.NotFlagged, [])
+}
+
+priv fn is_chattr_flag(a: str) -> bool {
+    let b: [u8] = a
+    if b.len() < 2 || b[0] != '-' { return false }
+    for i in 1..b.len() {
+        let c: u8 = b[i]
+        if c != 'R' && c != 'V' && c != 'f' && c != 'v' { return false }
+    }
+    true
+}
+
+priv fn is_chattr_mode(a: str) -> bool {
+    let b: [u8] = a
+    if b.len() < 2 { return false }
+    if b[0] != '+' && b[0] != '-' && b[0] != '=' { return false }
+    for i in 1..b.len() {
+        let c: u8 = b[i]
+        let ok: bool = match c {
+            'a' | 'A' | 'c' | 'C' | 'd' | 'D' | 'e' | 'i' | 'j' | 'P' | 's' | 'S' | 't' | 'T' | 'u' => true,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn rule_chattr(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    if cmd == "setfacl" {
+        for a in args {
+            match a {
+                "-m" | "--modify" | "-M" | "--modify-file" | "-x" | "--remove" | "-X" | "--remove-file" | "-b" | "--remove-all" | "-k" | "--remove-default" | "--set" | "-S" | "--set-file" => return (.Review, ["setfacl changes file ACLs"]),
+                _ => (),
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    if cmd == "setfattr" {
+        for a in args {
+            if a == "-w" || a == "-x" || a == "--remove" || a == "-n" || a == "--set" || bytes_starts_with(a, "--name=") || bytes_starts_with(a, "--value=") {
+                return (.Review, ["setfattr changes extended attributes"])
+            }
+        }
+        return (.NotFlagged, [])
+    }
+    let filtered: Vec<str> = []
+    for a in args {
+        if !is_chattr_flag(a) { filtered.push(a.clone()) }
+    }
+    if filtered.len() == 0 || !is_chattr_mode(filtered[0]) { return (.NotFlagged, []) }
+    let mb: [u8] = filtered[0]
+    let target: str = if filtered.len() > 1 { filtered[1].clone() } else { "." }
+    if mb[0] == '+' && bytes_find_byte_from(mb, 'i', 1) is .Some(_) && is_critical_file(target) {
+        return (.Risky, ["makes a critical system file immutable"])
+    }
+    (.Review, ["chattr changes file attributes"])
+}
+
+priv fn rule_nmcli(args: [str]) -> (Verdict, Vec<str>) {
+    for a in plain_ops(args) {
+        match to_lower_ascii(a) {
+            "up" | "down" | "del" | "delete" | "add" | "mod" | "modify" | "connect" | "disconnect" | "reload" | "clone" | "import" | "rollback" | "reapply" | "set" | "edit" | "migrate" | "checkpoint" | "off" | "on" => {
+                return (.Review, ["nmcli changes network configuration"])
+            },
+            _ => (),
+        }
+    }
+    (.NotFlagged, [])
+}
+
+// ------------------------------------------------ PKG_SUB / SUBCMD / SIMPLE
+priv fn rule_pkg_sub(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let vo: Vec<str> = match cmd {
+        "apt" | "apt-get" => ["-o", "--option", "-t", "--target-release", "-c", "--config-file"],
+        "dnf" => ["--installroot", "--releasever", "--setopt", "--disablerepo", "--enablerepo", "--repofrompath", "--repo", "--rpmverbosity", "--exclude", "-x", "--arch", "--forcearch", "--includepkgs", "--downloaddir", "--destdir", "--comment", "--secseverity", "--advisory", "--bz", "--cve"],
+        "yum" => ["--installroot", "--releasever", "--setopt", "--disablerepo", "--enablerepo", "--repofrompath", "--repo", "--rpmverbosity", "--exclude", "-x", "--arch", "--forcearch"],
+        "zypper" => ["-c", "--config", "-r", "--root", "-p", "--plus-repo", "-y", "--category", "-t", "--type", "-n", "--name", "-d", "--dir", "--reposd-dir", "--cache-dir", "-x", "--exclude"],
+        "apk" => ["-X", "--repository", "--repositories-file", "--keys-dir", "--cache-dir", "--arch", "--root"],
+        "brew" => ["--prefix", "--cellar", "--repo", "--cache", "--env", "--arch", "--file", "--git", "--repository"],
+        "puppet" => ["--server", "--environment", "--certname", "--masterport", "--ca_server", "--ca_port", "--dns_alt_names", "--waitforcert", "--onetime", "--verbose", "--debug", "--noop", "--test", "--tags", "--skip_tags", "--detailed-exits", "--logdest", "--summarize", "--color", "--modulepath"],
+        _ => [],
+    }
+    let (rest, _) = split_opts(args, vo.view_of())
+    let sub: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let matched: bool = match cmd {
+        "add-apt-repository" | "apt-add-repository" | "dpkg-reconfigure" | "xbps-install" | "xbps-remove" | "xbps-reconfigure" | "urpmi" | "urpme" | "portinstall" | "pkgadd" => true,
+        "apt" => match sub { "install" | "remove" | "purge" | "autoremove" | "upgrade" | "full-upgrade" | "dist-upgrade" | "update" | "add-repository" | "edit-sources" | "mark" | "satisfy" | "reinstall" | "build-dep" | "holds" => true, _ => false },
+        "apt-get" => match sub { "install" | "remove" | "purge" | "autoremove" | "upgrade" | "full-upgrade" | "dist-upgrade" | "update" | "build-dep" | "mark" | "satisfy" | "reinstall" => true, _ => false },
+        "apt-mark" => match sub { "hold" | "unhold" | "auto" | "manual" | "minauto" => true, _ => false },
+        "apt-key" => match sub { "add" | "adv" | "del" | "update" | "net-update" | "export" => true, _ => false },
+        "dnf" => match sub { "install" | "remove" | "erase" | "autoremove" | "upgrade" | "update" | "distro-sync" | "downgrade" | "reinstall" | "swap" | "groupinstall" | "groupremove" | "group" | "module" | "config-manager" | "system-upgrade" | "offline" | "mark" | "exclude" | "versionlock" => true, _ => false },
+        "yum" => match sub { "install" | "remove" | "erase" | "autoremove" | "upgrade" | "update" | "distro-sync" | "downgrade" | "reinstall" | "swap" | "groupinstall" | "groupremove" | "group" | "module" | "config-manager" | "system-upgrade" | "versionlock" => true, _ => false },
+        "microdnf" => match sub { "install" | "remove" | "upgrade" | "update" | "distro-sync" | "downgrade" | "reinstall" | "clean" => true, _ => false },
+        "zypper" => match sub { "install" | "in" | "remove" | "rm" | "update" | "up" | "dup" | "dist-upgrade" | "patch" | "ar" | "addrepo" | "rr" | "removerepo" | "mr" | "modifyrepo" | "si" | "source-install" | "clean" | "cc" => true, _ => false },
+        "apk" => match sub { "add" | "del" | "fix" | "upgrade" | "cache" => true, _ => false },
+        "eopkg" => match sub { "install" | "it" | "remove" | "rm" | "upgrade" | "up" | "delete" => true, _ => false },
+        "slackpkg" => match sub { "install" | "remove" | "upgrade" | "reinstall" | "new-config" | "blacklist" => true, _ => false },
+        "equo" => match sub { "install" | "remove" | "upgrade" | "update" => true, _ => false },
+        "swupd" => match sub { "bundle-add" | "bundle-remove" | "update" | "verify" | "repair" | "os-install" | "autoupdate" => true, _ => false },
+        "pkg" => match sub { "install" | "remove" | "upgrade" | "autoremove" | "clean" | "locking" | "register" | "unregister" | "delete" | "annotate" | "backup" | "restore" | "set" | "unset" | "config" | "alias" | "create" | "add" | "import" => true, _ => false },
+        "pkgin" => match sub { "install" | "removes" | "upgrade" | "full-upgrade" => true, _ => false },
+        "portmaster" => match sub { "install" | "upgrade" | "delete" | "distclean" => true, _ => false },
+        "brew" => match sub { "install" | "uninstall" | "remove" | "upgrade" | "update" | "reinstall" | "tap" | "untap" | "services" | "link" | "postinstall" | "vendor-install" => true, _ => false },
+        "port" => match sub { "install" | "uninstall" | "upgrade" | "activate" | "deactivate" | "load" | "unload" | "fetch" | "archive" | "rev-upgrade" | "selfupdate" | "mirror" | "diagnose" | "reclaim" => true, _ => false },
+        "snap" => match sub { "install" | "remove" | "refresh" | "revert" | "enable" | "disable" | "ack" | "set" | "restore" => true, _ => false },
+        "flatpak" => match sub { "install" | "uninstall" | "update" | "repair" | "config" | "create-usb" | "remote-add" | "remote-delete" | "remote-modify" | "remote-renumber" | "mask" | "override" | "enter" => true, _ => false },
+        "pyenv" | "rbenv" | "goenv" | "jenv" | "phpenv" | "nodenv" => match sub { "install" | "uninstall" | "rehash" => true, _ => false },
+        "nvm" => match sub { "install" | "uninstall" | "reinstall" | "use" | "alias" | "unalias" => true, _ => false },
+        "sdk" => match sub { "install" | "uninstall" | "default" | "use" | "current" => true, _ => false },
+        "asdf" => match sub { "install" | "uninstall" | "update" | "add" | "remove" | "plugin" | "reshim" => true, _ => false },
+        "mise" => match sub { "install" | "uninstall" | "update" | "upgrade" | "use" | "self-update" => true, _ => false },
+        "puppet" => match sub { "agent" | "apply" | "cert" | "ca" => true, _ => false },
+        _ => false,
+    }
+    if matched { (.Review, ["$cmd $sub installs/removes/updates system packages"]) } else { (.NotFlagged, []) }
+}
+
+priv fn rule_subcmd(args: [str], cmd: str) -> (Verdict, Vec<str>) {
+    let vo: Vec<str> = match cmd {
+        "crictl" => ["--config", "-c", "--image-endpoint", "-i", "--runtime-endpoint", "-r", "--timeout", "-t"],
+        "ctr" => ["--address", "-a", "--connect-timeout", "--namespace", "-n", "--timeout"],
+        "s3cmd" => ["-c", "--config", "--host", "--host-bucket", "-n", "--from-dir"],
+        "gsutil" => ["-o", "-m", "-q", "-d", "-D", "-h", "-b", "-p", "-u", "-i", "-e", "-z", "-r", "-n", "-s", "-t", "-w", "-x", "-y", "-v", "-a", "-A", "-Z", "-R", "-N", "-P", "-B", "-C", "-L", "-S", "-T", "-U", "-V", "-W", "-X", "-Y"],
+        "mc" => ["--config-dir", "-C", "--quiet", "-q", "--no-color", "--json", "--insecure", "--debug", "-d", "--output", "-o", "--id", "-I", "--secret", "-S", "--endpoint", "-E", "--api", "--path"],
+        _ => [],
+    }
+    let (rest, seen) = split_opts(args, vo.view_of())
+    let sub: str = if rest.len() > 0 { to_lower_ascii(rest[0]) } else { "" }
+    let flags = flag_chars(args)
+
+    let is_rev: bool = match cmd {
+        "machinectl" => match sub { "poweroff" | "reboot" | "halt" | "terminate" | "kill" | "stop" | "restart" | "start" | "login" | "shell" | "enable" | "disable" | "mask" | "unmask" | "set-default" | "pull" | "import" | "install" | "remove" | "reset" | "set-property" | "clean" | "suspend" | "edit" => true, _ => false },
+        "buildah" => sub == "rm" || sub == "rmi",
+        "crictl" => match sub { "rmp" | "rmi" | "stop" | "rm" | "exec" | "execsync" | "run" => true, _ => false },
+        "ctr" => sub == "rm" || sub == "rmi" || sub == "run",
+        "s3cmd" => match sub { "expire" | "setacl" | "policy" | "sync" | "mv" => true, _ => false },
+        "gsutil" => match sub { "acl" | "iam" | "versioning" | "lifecycle" | "logging" | "cors" | "web" | "kms" | "retention" | "setmeta" | "label" | "notification" | "requesterpays" | "billing" => true, _ => false },
+        "mc" => match sub { "alias" | "policy" | "anonymous" | "retention" | "quota" | "admin" | "config" | "update" => true, _ => false },
+        _ => false,
+    }
+    if is_rev {
+        let label = if sub.len() > 0 { "$cmd $sub" } else { cmd.clone() }
+        return (.Review, ["$label installs/removes/changes system packages or state"])
+    }
+    let is_risky: bool = match cmd {
+        "s3cmd" => match sub { "del" | "rm" | "dela" | "multidel" | "multipart" | "rb" | "bulkdel" => true, _ => false },
+        "gsutil" => sub == "rm" || sub == "rb",
+        "mc" => sub == "rm" || sub == "rb" || sub == "rmb",
+        _ => false,
+    }
+    if is_risky { return (.Risky, ["$cmd $sub: destructive operation"]) }
+    if cmd == "s3cmd" {
+        for s in seen {
+            match s {
+                "--delete-removed" | "--delete-source" | "--delete-excluded" | "--delete-after" | "--delete-before" | "--delete" => return (.Review, ["$cmd: modifying option"]),
+                _ => (),
+            }
+        }
+    }
+    if cmd == "gsutil" && (flag_bits_has(flags, 'd') || vec_contains_str(seen, "d")) {
+        return (.Review, ["$cmd: modifying option"])
+    }
+    (.NotFlagged, [])
+}
+
+priv fn lookup_simple(cmd: str) -> Option<(Verdict, str)> {
+    match cmd {
+        "mkfs" | "mke2fs" | "mkntfs" | "make_f2fs" | "make_exfat" | "mkexfatfs" | "mkf2fs" | "newfs" | "newfs_msdos" | "mkswap" | "blkdiscard" | "sg_format" | "sg_write_buffer" | "nwipe" | "shutdown" | "reboot" | "halt" | "poweroff" | "killall5" => .Some((.Risky, "$cmd destroys data / changes machine state")),
+        "at" => .Some((.Review, "schedules a job for later (at)")),
+        "batch" => .Some((.Review, "schedules a job for later (batch)")),
+        "mknod" => .Some((.Review, "creates device nodes")),
+        "kexec" => .Some((.Review, "boots into a new kernel immediately (kexec)")),
+        "ansible-playbook" | "ansible-pull" => .Some((.Review, "$cmd runs plays against hosts")),
+        "chef-client" | "chef-solo" | "salt" | "salt-call" => .Some((.Review, "$cmd applies configuration management")),
+        "git-daemon" | "git-upload-pack" | "git-receive-pack" | "git-http-backend" => .Some((.Review, "starts a git network service")),
+        "pm-hibernate" | "pm-suspend" | "pm-suspend-hybrid" | "hibernate" | "suspend" | "useradd" | "userdel" | "usermod" | "adduser" | "deluser" | "addgroup" | "delgroup" | "groupadd" | "groupdel" | "groupmod" | "groupmems" | "passwd" | "chpasswd" | "gpasswd" | "visudo" | "vipw" | "vigr" | "newusers" | "pwconv" | "pwunconv" | "grpconv" | "grpunconv" | "smbpasswd" | "pdbedit" | "authconfig" | "authconfig-tui" | "authselect" | "pam-auth-update" | "systemd-sysusers" | "systemd-firstboot" | "systemd-machine-id-setup" | "systemd-cryptenroll" | "systemd-repart" | "systemd-mount" | "systemd-umount" | "modprobe" | "rmmod" | "insmod" | "mkinitramfs" | "update-initramfs" | "dracut" | "mkinitcpio" | "grub-install" | "grub-mkconfig" | "grub2-mkconfig" | "update-grub" | "update-grub2" | "grub-set-default" | "grub-reboot" | "grub-editenv" | "grub-bios-setup" | "lilo" | "elilo" | "yaboot" | "extlinux" | "syslinux" | "refind-install" | "zipl" | "kernel-install" | "update-secureboot-policy" | "shim-install" | "chcon" | "fixfiles" | "setfiles" | "semodule" | "load_policy" | "losetup" | "swapon" | "swapoff" | "resize2fs" | "e2label" | "xfs_admin" | "xfs_growfs" | "xfs_freeze" | "fsfreeze" | "ntfsfix" | "ntfslabel" | "fatlabel" | "reiserfstune" | "jfs_tune" | "blkdeactivate" | "iozone" | "ntfs-3g" | "sshfs" | "curlftpfs" | "guestmount" | "virt-sysprep" | "virt-resize" | "virt-sparsify" | "virt-p2v" | "virt-v2v" | "virt-rescue" | "veritysetup" | "integritysetup" | "resolvconf" | "nmap" | "masscan" | "zmap" | "unicornscan" | "netdiscover" | "arp-scan" | "arp-sweep" | "naabu" | "rustscan" | "tcpdump" | "tshark" | "dumpcap" | "wireshark" | "ngrep" | "netsniff-ng" | "termshark" | "aircrack-ng" | "airbase-ng" | "airodump-ng" | "aireplay-ng" | "airmon-ng" | "wifite" | "wifite2" | "reaver" | "bully" | "hashcat" | "john" | "hydra" | "medusa" | "ncrack" | "patator" | "msfconsole" | "msfvenom" | "msfd" | "msfrpc" | "sqlmap" | "nikto" | "dirb" | "gobuster" | "ffuf" | "wfuzz" | "feroxbuster" | "whatweb" | "nuclei" | "subfinder" | "amass" | "recon-ng" | "setoolkit" | "ettercap" | "etterfilter" | "arpspoof" | "dnsspoof" | "macof" | "dsniff" | "filesnarf" | "mailsnarf" | "msgsnarf" | "urlsnarf" | "webspy" | "yersinia" | "hping" | "hping2" | "hping3" | "nping" | "responder" | "mitmf" | "bettercap" | "tcpkill" | "secretsdump" | "secretsdump.py" | "mimikatz" | "pypykatz" | "laZagne" | "chntpw" | "crackmapexec" | "netexec" | "nxc" | "evil-winrm" | "brutespray" | "rainbowcrack" | "rcrack" | "ophcrack" | "cewl" | "crunch" | "dirsearch" | "wafw00f" | "wpscan" | "droopescan" | "joomscan" | "bbqsql" | "sqlninja" | "xsstrike" | "dalfox" | "commix" | "xsser" | "beef-xss" | "beef" | "zaproxy" | "owasp-zap" | "burpsuite" | "mitmproxy" | "mitmdump" | "sysdig" | "bpftrace" | "stap" | "systemtap" | "sn1per" | "sparta" | "srm" | "wipe" | "sfill" | "sswap" | "sdmem" | "smem" | "bcwipe" | "scrub" | "zerofree" | "killall" | "skill" | "snice" | "dnf-automatic" | "dpkg-divert" | "dpkg-statoverride" | "xfs_copy" | "xfs_io" | "xfs_mkfile" | "xfs_mdrestore" | "xfs_quota" | "xfs_scrub" | "xfs_spaceman" | "xfs_fsr" => .Some((.Review, "$cmd changes system/configuration state or is security tooling")),
+        _ => .None,
+    }
+}
+
+priv fn is_cloud_cmd(cmd: str) -> bool {
+    match cmd {
+        "doctl" | "hcloud" | "civo" | "linode" | "linode-cli" | "scw" | "ovh" | "openstack" | "ibmcloud" | "oci" | "aliyun" | "tccli" | "bcecmd" | "qshell" | "equinix-metal-cli" | "packet" | "vultr" | "digitalocean" | "vercel" | "netlify" | "fly" | "render" | "railway" | "heroku" | "supabase" | "firebase" | "neon" | "pscale" | "planetscale" | "turso" | "xata" | "upstash" | "launchdarkly" | "wrangler" | "pulumi" | "cdk" | "sam" | "serverless" | "sls" | "kops" | "eksctl" | "argocd" | "flux" | "velero" | "istioctl" | "linkerd" | "minikube" | "kind" | "k3d" | "tilt" | "skaffold" | "ctlptl" | "multipass" | "limactl" | "colima" | "incus" | "lxd" | "lxc" | "virsh" | "vmrun" | "VBoxManage" | "xl" | "skopeo" | "ceph" | "rbd" | "rados" | "gluster" | "ipfs" | "kopia" | "duplicity" => true,
+        _ => false,
+    }
+}
+
+priv fn is_secret_cli_cmd(cmd: str) -> bool {
+    match cmd {
+        "op" | "bw" | "pass" | "gopass" | "vault" | "consul" | "nomad" | "security" | "keyctl" | "secret-tool" | "doppler" | "infisical" => true,
+        _ => false,
+    }
+}
+
+priv fn is_pkg_sub_cmd(cmd: str) -> bool {
+    match cmd {
+        "apt" | "apt-get" | "apt-mark" | "apt-key" | "add-apt-repository" | "apt-add-repository" | "dpkg-reconfigure" | "dnf" | "yum" | "microdnf" | "zypper" | "apk" | "xbps-install" | "xbps-remove" | "xbps-reconfigure" | "eopkg" | "urpmi" | "urpme" | "slackpkg" | "equo" | "swupd" | "pkg" | "pkgin" | "portmaster" | "portinstall" | "pkgadd" | "brew" | "port" | "snap" | "flatpak" | "pyenv" | "rbenv" | "goenv" | "jenv" | "phpenv" | "nodenv" | "nvm" | "sdk" | "asdf" | "mise" | "puppet" => true,
+        _ => false,
+    }
+}
+
+priv fn is_subcmd_cmd(cmd: str) -> bool {
+    match cmd {
+        "machinectl" | "buildah" | "crictl" | "ctr" | "s3cmd" | "gsutil" | "mc" => true,
+        _ => false,
+    }
+}
+
+priv fn is_decoder_rule_cmd(cmd: str) -> bool {
+    match cmd {
+        "base64" | "b64" | "xxd" | "openssl" | "gpg" | "gpg2" | "age" | "sops" | "gzip" | "gunzip" | "zcat" | "bzip2" | "bunzip2" | "bzcat" | "xz" | "unxz" | "xzcat" | "zstd" | "unzstd" | "zstdcat" | "lz4" | "lz4cat" | "lzop" | "lzma" | "uncompress" | "basenc" | "base32" | "ascii85" | "uudecode" | "hexdump" | "unlz4" | "unlzma" | "lzcat" => true,
+        _ => false,
+    }
+}
+
+priv fn is_misc_net_cmd(cmd: str) -> bool {
+    match cmd {
+        "ftp" | "tftp" | "ncftp" | "mail" | "mailx" | "sendmail" | "msmtp" | "mutt" | "neomutt" | "ssmtp" | "swaks" | "smbclient" | "nsupdate" | "rsh" | "rlogin" | "rcp" | "rdist" | "mosh" | "ssh-keyscan" | "dig" | "nslookup" | "host" | "ping" | "ping6" | "traceroute" | "tracepath" | "mtr" | "whois" => true,
+        _ => false,
+    }
+}
+
+priv fn is_lvm_cmd(cmd: str) -> bool {
+    match cmd {
+        "pvremove" | "vgremove" | "lvremove" | "lvreduce" | "pvcreate" | "vgcreate" | "lvcreate" | "pvmove" | "lvextend" | "lvresize" | "vgextend" | "vgreduce" | "pvresize" | "lvconvert" | "lvchange" | "vgchange" | "pvchange" | "lvrename" | "vgrename" | "vgsplit" | "vgmerge" | "vgexport" | "vgimport" | "pvck" | "vgck" | "lvmetad" | "lvmdiskscan" | "lvm" | "pvdisplay" | "vgdisplay" | "lvdisplay" | "pvscan" | "vgscan" | "lvscan" | "pvs" | "vgs" | "lvs" | "lvmconfig" => true,
+        _ => false,
+    }
+}
+
+priv fn has_rule(cmd: str) -> bool {
+    if is_cloud_cmd(cmd) || is_db_client(cmd) || is_secret_cli_cmd(cmd) || is_pkg_sub_cmd(cmd) || is_subcmd_cmd(cmd) || is_decoder_rule_cmd(cmd) || is_misc_net_cmd(cmd) || is_lvm_cmd(cmd) {
+        return true
+    }
+    if lookup_simple(cmd) is .Some(_) { return true }
+    match cmd {
+        "rm" | "unlink" | "chmod" | "chown" | "chgrp" | "mv" | "cp" | "ln" | "install" | "tee" | "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" | "shred" | "truncate" | "find" | "curl" | "wget" | "wget2" | "fetch" | "aria2c" | "http" | "https" | "xh" | "yt-dlp" | "youtube-dl" | "ytdlp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" | "scp" | "rsync" | "sftp" | "source" | "." | "export" | "unset" | "set" | "shopt" | "history" | "declare" | "typeset" | "echo" | "printf" | "printenv" | "kill" | "pkill" | "systemctl" | "loginctl" | "crontab" | "tar" | "unzip" | "7z" | "7za" | "7zr" | "git" | "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" | "kubectl" | "oc" | "helm" | "terraform" | "tofu" | "terragrunt" | "vagrant" | "aws" | "gcloud" | "az" | "rclone" | "gh" | "glab" | "pip" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "gem" | "rustup" | "dotnet" | "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" | "uv" | "pipx" | "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" | "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" | "dpkg" | "rpm" | "emerge" | "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" | "guix" | "conda" | "mamba" | "micromamba" | "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" | "svc" | "chkconfig" | "update-rc.d" | "rc-update" | "nginx" | "httpd" | "apachectl" | "caddy" | "rndc" | "mount" | "umount" | "fsck" | "e2fsck" | "xfs_repair" | "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" | "wipefs" | "nvme" | "hdparm" | "fio" | "badblocks" | "cryptsetup" | "mdadm" | "zfs" | "zpool" | "btrfs" | "dmsetup" | "partx" | "kpartx" | "multipath" | "mpathconf" | "iscsiadm" | "xfs_db" | "debugfs" | "blockdev" | "tune2fs" | "sdparm" | "qemu-img" | "ip" | "bridge" | "tc" | "ifconfig" | "iwconfig" | "iwpriv" | "ethtool" | "iw" | "brctl" | "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" | "sysctl" | "hostname" | "hostnamectl" | "wg" | "wg-quick" | "networkctl" | "resolvectl" | "wpa_cli" | "chronyc" | "netplan" | "ifdown" | "ssh-keygen" | "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" | "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" | "auditctl" | "dmesg" | "journalctl" | "logrotate" | "bleachbit" | "update-alternatives" | "date" | "hwclock" | "setfacl" | "setfattr" | "trust" | "certutil" | "certbot" | "acme.sh" | "softwareupdate" | "mas" | "installer" | "virt-customize" | "ansible-vault" | "timeshift" | "borg" | "restic" | "sed" | "awk" | "gawk" | "mawk" | "nawk" | "rabbitmqctl" | "kafka-acls" | "kafka-features" | "stress" | "stress-ng" | "cpuburn" | "stressapptest" | "xfs_" | "tmux" | "screen" | "fuser" | "pacman-key" | "makepkg" | "openvpn" | "route" | "xhost" | "chattr" | "nmcli" | "lftp" => true,
+        _ => false,
+    }
+}
+
+priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    match cmd {
+        "rm" => rule_rm(args, mut seg),
+        "unlink" => rule_unlink(args, mut seg),
+        "chmod" => rule_chmod(args),
+        "chown" | "chgrp" => rule_chown(args),
+        "mv" => rule_mv(args),
+        "cp" => rule_cp(args),
+        "ln" => rule_ln(args),
+        "install" => rule_install(args),
+        "tee" => rule_tee(args, mut seg),
+        "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" => rule_dd(args),
+        "shred" => rule_shred(args, mut seg),
+        "truncate" => rule_truncate(args),
+        "find" => rule_find(args, mut seg, depth, mut ctx, mut extras),
+        "curl" => rule_curl(args, mut seg),
+        "wget" | "wget2" | "fetch" => rule_wget(args, mut seg),
+        "aria2c" => rule_aria2(args, mut seg),
+        "http" | "https" | "xh" => rule_http(args, mut seg),
+        "yt-dlp" | "youtube-dl" | "ytdlp" => rule_ytdlp(mut seg),
+        "nc" | "ncat" | "netcat" | "socat" => rule_netcat(args, mut seg),
+        "telnet" => rule_telnet(mut seg),
+        "scp" => rule_scp(args, mut seg),
+        "rsync" => rule_rsync(args, mut seg),
+        "sftp" => rule_sftp(args, mut seg),
+        "lftp" => rule_lftp(args, mut seg),
+        "source" | "." => rule_source(args, mut seg, ctx),
+        "export" => rule_export(args, mut seg),
+        "unset" => rule_unset(args),
+        "set" => rule_set(args, mut seg),
+        "shopt" => rule_shopt(args),
+        "history" => rule_history(args, mut seg),
+        "declare" | "typeset" => rule_declare(args, mut seg),
+        "echo" | "printf" => rule_echo(args, mut seg),
+        "printenv" => rule_printenv(mut seg),
+        "kill" => rule_kill(args),
+        "pkill" => rule_pkill(args),
+        "systemctl" => rule_systemctl(args),
+        "loginctl" => rule_loginctl(args),
+        "crontab" => rule_crontab(args),
+        "tar" => rule_tar(args, mut seg),
+        "unzip" => rule_unzip(args),
+        "7z" | "7za" | "7zr" => rule_7z(args, cmd),
+        "git" => rule_git(args, mut seg, depth, mut ctx, mut extras),
+        "docker" | "podman" | "nerdctl" => rule_docker(args, mut seg, depth, mut ctx, mut extras, cmd),
+        "docker-compose" | "podman-compose" => {
+            let ca: Vec<str> = ["compose"]
+            for a in args { ca.push(a.clone()) }
+            rule_docker(ca.view_of(), mut seg, depth, mut ctx, mut extras, cmd)
+        },
+        "kubectl" | "oc" => rule_kubectl(args, mut seg, cmd),
+        "helm" => rule_helm(args),
+        "terraform" | "tofu" | "terragrunt" => rule_terraform(args, cmd),
+        "vagrant" => rule_vagrant(args),
+        "aws" => rule_aws(args, mut seg),
+        "gcloud" => rule_gcloud(args, mut seg),
+        "az" => rule_az(args, mut seg),
+        "rclone" => rule_rclone(args, mut seg),
+        "gh" | "glab" => rule_gh(args, mut seg, cmd),
+        "pip" => rule_pip(args, "pip"),
+        "npm" => rule_npm(args, mut seg, "npm"),
+        "pnpm" => rule_pnpm(args, "pnpm"),
+        "yarn" => rule_yarn(args, "yarn"),
+        "bun" => rule_bun(args, "bun"),
+        "deno" => rule_deno(args),
+        "go" => rule_go(args),
+        "gem" => rule_gem(args),
+        "rustup" => rule_rustup(args),
+        "dotnet" => rule_dotnet(args, mut seg),
+        "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" => rule_tool_mgr(args, cmd),
+        "uv" => rule_uv(args),
+        "pipx" => rule_pipx(args),
+        "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" => rule_migration(args, cmd),
+        "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" => rule_pacman(args, cmd),
+        "dpkg" => rule_dpkg(args),
+        "rpm" => rule_rpm(args),
+        "emerge" => rule_emerge(args),
+        "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" => rule_nix(args, mut seg, cmd),
+        "guix" => rule_guix(args),
+        "conda" | "mamba" | "micromamba" => rule_conda(args, cmd),
+        "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" => rule_svc(args, cmd),
+        "svc" => rule_svc_flags(args, "svc"),
+        "chkconfig" | "update-rc.d" | "rc-update" => rule_chkc(args, cmd),
+        "nginx" => rule_webserver(args, "nginx"),
+        "httpd" | "apachectl" => rule_webserver(args, "httpd"),
+        "caddy" => rule_caddy(args, mut seg),
+        "rndc" => rule_rndc(args),
+        "mount" | "umount" => (.Review, ["mounts/unmounts a filesystem"]),
+        "fsck" | "e2fsck" | "xfs_repair" => rule_fsck(args, "fsck"),
+        "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" => rule_parted_like(args, cmd),
+        "wipefs" => rule_wipefs(args),
+        "nvme" => rule_nvme(args),
+        "hdparm" => rule_hdparm(args),
+        "fio" => rule_fio(args),
+        "badblocks" => rule_badblocks(args),
+        "cryptsetup" => rule_cryptsetup(args),
+        "mdadm" => rule_mdadm(args),
+        "zfs" => rule_btrfs_zfs(args, "zfs"),
+        "zpool" => rule_btrfs_zfs(args, "zpool"),
+        "btrfs" => rule_btrfs_zfs(args, "btrfs"),
+        "dmsetup" => rule_dmsetup(args),
+        "partx" => rule_partx(args, "partx"),
+        "kpartx" => rule_partx(args, "kpartx"),
+        "multipath" => rule_multipath(args, "multipath"),
+        "mpathconf" => rule_multipath(args, "mpathconf"),
+        "iscsiadm" => rule_iscsiadm(args),
+        "xfs_db" => rule_xfs_db(args),
+        "debugfs" => rule_debugfs(args),
+        "blockdev" => rule_blockdev(args),
+        "tune2fs" => rule_tune2fs(args),
+        "sdparm" => rule_sdparm(args),
+        "qemu-img" => rule_qemu_img(args),
+        "ip" | "bridge" | "tc" => rule_ip(args, "ip"),
+        "ifconfig" | "iwconfig" | "iwpriv" => rule_ifconfig(args, if cmd == "iwpriv" { "ifconfig" } else { "ifconfig" }),
+        "ethtool" => rule_ethtool(args),
+        "iw" => rule_iw(args),
+        "brctl" => rule_brctl(args),
+        "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" => rule_firewall(args, cmd),
+        "sysctl" => rule_sysctl(args),
+        "hostname" => rule_hostname(args, "hostname"),
+        "hostnamectl" => rule_hostname(args, "hostnamectl"),
+        "wg" => rule_wg(args, "wg"),
+        "wg-quick" => rule_wg(args, "wg-quick"),
+        "networkctl" => rule_networkctl(args),
+        "resolvectl" => rule_resolvectl(args),
+        "wpa_cli" => rule_wpa_cli(args),
+        "chronyc" => rule_chrony(args),
+        "netplan" => rule_netplan(args),
+        "ifdown" => (.Review, ["brings a network interface down"]),
+        "ssh-keygen" => rule_ssh_misc(args, "ssh-keygen"),
+        "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" => rule_boot(args, cmd),
+        "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" => rule_selinux(args, cmd),
+        "auditctl" => rule_auditctl(args),
+        "dmesg" | "journalctl" | "logrotate" => rule_logs(args, cmd),
+        "bleachbit" => rule_bleachbit(args),
+        "update-alternatives" => rule_alt(args),
+        "date" | "hwclock" => rule_clock(args, cmd),
+        "chattr" => rule_chattr(args, "chattr"),
+        "setfacl" => rule_chattr(args, "setfacl"),
+        "setfattr" => rule_chattr(args, "setfattr"),
+        "trust" => rule_trust(args),
+        "certutil" => rule_certutil(args),
+        "certbot" => rule_certbot(args, mut seg, depth, mut ctx, mut extras),
+        "acme.sh" => rule_acme(args),
+        "softwareupdate" => rule_softwareupdate(args),
+        "mas" => rule_bare_metal(args, "mas"),
+        "installer" => rule_bare_metal(args, "installer"),
+        "virt-customize" => rule_bare_metal(args, "virt-customize"),
+        "ansible-vault" => rule_ansible_vault(args),
+        "timeshift" | "borg" | "restic" => rule_backup(args, mut seg, cmd),
+        "sed" => rule_sed(args, mut seg),
+        "awk" | "gawk" | "mawk" | "nawk" => rule_awk(args, mut seg, depth, mut ctx, mut extras),
+        "rabbitmqctl" => rule_rabbitmq(args),
+        "kafka-acls" | "kafka-features" => rule_kafka_acls(args),
+        "stress" | "stress-ng" | "cpuburn" | "stressapptest" => (.Review, ["$cmd exhausts system resources"]),
+        "xfs_" => (.Review, ["xfs tooling modifies filesystem state"]),
+        "tmux" => rule_multiplexer(args, mut seg, depth, mut ctx, mut extras, "tmux"),
+        "screen" => rule_multiplexer(args, mut seg, depth, mut ctx, mut extras, "screen"),
+        "fuser" => rule_fuser(args),
+        "pacman-key" => rule_pacman_key(args),
+        "makepkg" => rule_makepkg(args),
+        "openvpn" => rule_openvpn(args),
+        "route" => rule_route(args),
+        "xhost" => rule_xhost(args),
+        "nmcli" => rule_nmcli(args),
+        _ => {
+            if is_cloud_cmd(cmd) { return rule_cloud(args, mut seg, depth, mut ctx, mut extras, cmd) }
+            if is_db_client(cmd) { return rule_db(args, mut seg, cmd) }
+            if is_secret_cli_cmd(cmd) { return rule_secret_cli(args, mut seg, cmd) }
+            if is_pkg_sub_cmd(cmd) { return rule_pkg_sub(args, cmd) }
+            if is_subcmd_cmd(cmd) { return rule_subcmd(args, cmd) }
+            if is_decoder_rule_cmd(cmd) { return rule_decoder(args, mut seg, cmd) }
+            if is_misc_net_cmd(cmd) { return rule_misc_net(args, mut seg, cmd) }
+            if is_lvm_cmd(cmd) { return rule_lvm(args, cmd) }
+            if lookup_simple(cmd) is .Some((v, why)) { return (v, [why]) }
+            (.NotFlagged, [])
+        },
+    }
+}

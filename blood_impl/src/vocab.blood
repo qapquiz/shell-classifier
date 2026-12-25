@@ -1,0 +1,109 @@
+namespace shell_classifier
+
+// Vocabulary tables compiled to direct string match dispatch (zero heap allocs).
+
+priv fn is_shell(cmd: str) -> bool {
+    match cmd {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish" | "csh" | "tcsh" | "busybox-sh" | "rbash" | "lksh" => true,
+        _ => false,
+    }
+}
+
+priv fn is_interpreter(cmd: str) -> bool {
+    if is_shell(cmd) { return true }
+    match cmd {
+        "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "php" | "lua" | "luajit" | "Rscript" | "powershell" | "pwsh" | "tclsh" | "wish" | "expect" | "awk" | "gawk" | "mawk" | "nawk" | "sed" | "deno" | "bun" | "ts-node" | "tsx" | "irb" => true,
+        _ => false,
+    }
+}
+
+priv fn is_path_consumer(cmd: str) -> bool {
+    match cmd {
+        "rm" | "rmdir" | "unlink" | "chmod" | "chown" | "chgrp" | "cat" | "ln" | "mv" | "cp" | "install" | "shred" | "truncate" | "file" | "stat" | "du" | "wc" | "md5sum" | "sha1sum" | "sha256sum" | "grep" | "tar" | "zip" | "gzip" | "sed" | "awk" | "base64" | "split" | "touch" | "mkdir" | "strings" | "hexdump" | "od" | "xxd" | "lpr" | "xargs" | "ls" | "head" | "tail" | "less" | "more" | "diff" | "cmp" | "bunzip2" | "gunzip" | "unxz" | "unzip" | "zstd" | "lz4" | "sort" | "uniq" | "tr" | "rev" | "tac" | "nl" | "expand" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ssh_family(cmd: str) -> bool {
+    match cmd {
+        "ssh" | "scp" | "sftp" | "rsync" | "ssh-copy-id" | "ssh-keygen" | "ssh-add" | "autossh" | "mosh" | "sshfs" => true,
+        _ => false,
+    }
+}
+
+priv fn is_identity_opt(a: str) -> bool {
+    match a {
+        "-i" | "--identity-file" | "-F" | "--config" | "-o" | "--option" | "-J" | "--jump" | "--certificate-file" | "-e" | "--rsh" | "--identity" | "-P" | "--private-key" | "--cert" | "--ca" | "-c" | "--cipher" => true,
+        _ => false,
+    }
+}
+
+priv fn is_db_client(cmd: str) -> bool {
+    match cmd {
+        "psql" | "pg" | "mysql" | "mariadb" | "mysqladmin" | "sqlite3" | "sqlite" | "clickhouse-client" | "clickhouse" | "cockroach" | "ybsql" | "sqlplus" | "sql" | "sqlcl" | "snowsql" | "influx" | "influxdb" | "cqlsh" | "cassandra-cqlsh" | "cypher-shell" | "neo4j" | "mongo" | "mongosh" | "mongorestore" | "redis-cli" | "redis" | "sqlcmd" | "mssql-cli" | "duckdb" | "db2" | "isql" | "vsql" | "dolt" | "usql" | "litecli" | "mycli" | "pgcli" | "sqlline" | "impala-shell" | "beeline" | "hive" | "presto" | "trino" | "pg_restore" | "etcdctl" | "kafka-topics" | "kafka-configs" => true,
+        _ => false,
+    }
+}
+
+priv fn is_sensitive_env(name: str) -> bool {
+    match name {
+        "LD_PRELOAD" | "LD_LIBRARY_PATH" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES" | "DYLD_LIBRARY_PATH" | "DYLD_FRAMEWORK_PATH" | "BASH_ENV" | "ENV" | "PROMPT_COMMAND" | "PYTHONPATH" | "PYTHONSTARTUP" | "PERL5OPT" | "PERL5LIB" | "RUBYOPT" | "RUBYLIB" | "NODE_OPTIONS" | "NODE_PATH" | "GIT_SSH_COMMAND" | "GIT_EXTERNAL_DIFF" | "GIT_CORE_HOOKS_PATH" | "FPATH" | "IFS" | "PERL5SHELL" | "CLASSPATH" | "JAVA_TOOL_OPTIONS" | "_JAVA_OPTIONS" | "JDK_JAVA_OPTIONS" | "DOTNET_STARTUP_HOOKS" | "COR_PROFILER" | "CORECLR_PROFILER" | "COR_ENABLE_PROFILING" | "LOCPATH" | "NLSPATH" | "GCONV_PATH" | "HOME" | "PYTHONHOME" | "PYTHONINSPECT" | "PS4" | "BASH_XTRACEFD" | "CURL_HOME" | "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_NOSYSTEM" | "GIT_PROXY_COMMAND" | "SSH_ASKPASS" | "GNUPGHOME" | "DOCKER_HOST" | "DOCKER_CONFIG" | "KUBECONFIG" | "AWS_SHARED_CREDENTIALS_FILE" | "AWS_CONFIG_FILE" | "GOOGLE_APPLICATION_CREDENTIALS" | "NPM_CONFIG_USERCONFIG" | "PIP_CONFIG_FILE" => true,
+        _ => false,
+    }
+}
+
+priv fn is_hist_env(name: str) -> bool {
+    name == "HISTFILE" || name == "HISTSIZE" || name == "HISTFILESIZE"
+}
+
+priv fn is_device_content_cmd(cmd: str) -> bool {
+    match cmd {
+        "cat" | "cp" | "mv" | "ln" | "dd" | "tee" | "tar" | "gzip" | "gunzip" | "zcat" | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" | "lz4" | "unzip" | "zip" | "7z" | "split" | "csplit" | "truncate" | "shred" | "sort" | "head" | "tail" | "wc" | "od" | "hexdump" | "xxd" | "strings" | "base64" | "openssl" | "gpg" | "chmod" | "chown" | "chgrp" | "rm" | "rmdir" | "unlink" | "touch" | "install" | "rsync" | "scp" | "sftp" | "awk" | "gawk" | "sed" | "cut" | "tr" | "less" | "more" | "vi" | "vim" | "nano" | "emacs" | "file" | "sha256sum" | "md5sum" | "sha1sum" | "cmp" | "diff" | "patch" | "ddrescue" | "dc3dd" | "conv" | "cpio" | "uudecode" | "python" | "perl" | "node" | "ruby" | "php" | "lua" | "iconv" | "rev" | "tac" | "nl" | "uniq" | "fold" | "fmt" | "pr" | "shuf" | "bzcat" | "lzma" | "lzop" | "lz4cat" | "zstdcat" | "xzcat" | "base32" | "basenc" | "ascii85" | "uuencode" | "crc32" | "b2sum" | "cksum" | "sum" | "pv" | "buffer" | "fio" | "iozone" | "bonnie++" | "mcopy" | "sg_dd" | "sdd" | "dd_rescue" => true,
+        _ => false,
+    }
+}
+
+priv fn is_metadata_cmd(cmd: str) -> bool {
+    match cmd {
+        "ls" | "stat" | "du" | "df" | "file" | "test" | "[" | "[[" | "find" | "tree" | "readlink" | "realpath" | "basename" | "dirname" | "mktemp" | "touch" | "chmod" | "chown" | "chgrp" | "cd" | "pushd" | "popd" | "mkdir" | "wc" | "type" | "which" | "whereis" => true,
+        _ => false,
+    }
+}
+
+priv fn alias_cmd(cmd: str) -> str {
+    if has_wrapper(cmd) || has_rule(cmd) {
+        return cmd.clone()
+    }
+    let b: [u8] = cmd
+    let n: u64 = b.len()
+    if n > 8 && bytes_starts_with(b, "python3.") { return "python" }
+    if n > 8 && bytes_starts_with(b, "python2.") { return "python2" }
+    if n > 5 && bytes_starts_with(b, "perl5") { return "perl" }
+    if n > 5 && bytes_starts_with(b, "ruby2") { return "ruby" }
+    if n > 5 && bytes_starts_with(b, "ruby3") { return "ruby" }
+    if n > 4 && bytes_starts_with(b, "php7") { return "php" }
+    if n > 4 && bytes_starts_with(b, "php8") { return "php" }
+    if n > 4 && bytes_starts_with(b, "lua5") { return "lua" }
+    if n > 4 && bytes_starts_with(b, "pip3") { return "pip" }
+    if n > 4 && bytes_starts_with(b, "pip2") { return "pip" }
+    if n > 6 && bytes_starts_with(b, "mount.") { return "mount" }
+    if n > 7 && bytes_starts_with(b, "umount.") { return "mount" }
+    if n > 5 && bytes_starts_with(b, "fsck.") { return "fsck" }
+    if n > 5 && bytes_starts_with(b, "mkfs.") { return "mkfs" }
+    if n > 5 && bytes_starts_with(b, "mkfs-") { return "mkfs" }
+    if n > 9 && bytes_starts_with(b, "iptables-") { return "iptables" }
+    if n > 10 && bytes_starts_with(b, "ip6tables-") { return "ip6tables" }
+    if n > 9 && bytes_starts_with(b, "ebtables-") { return "ebtables" }
+    if n > 10 && bytes_starts_with(b, "arptables-") { return "arptables" }
+    if n > 7 && bytes_starts_with(b, "docker-") { return "docker" }
+    if n > 7 && bytes_starts_with(b, "podman-") { return "podman" }
+    if n > 4 && bytes_starts_with(b, "yum-") { return "yum" }
+    if n > 4 && bytes_starts_with(b, "dnf-") { return "dnf" }
+    if n > 4 && bytes_starts_with(b, "xfs_") { return "xfs_" }
+    if n > 4 && bytes_starts_with(b, "nix-") { return "nix" }
+    if n > 7 && bytes_starts_with(b, "pacman-") { return "pacman" }
+    if n > 5 && bytes_starts_with(b, "xbps-") { return "xbps" }
+    if n > 3 && bytes_starts_with(b, "gem") { return "gem" }
+    if n > 2 && bytes_starts_with(b, "go") { return "go" }
+    cmd.clone()
+}

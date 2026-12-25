@@ -1,0 +1,196 @@
+namespace shell_classifier
+
+@derive(Copy, Eq, Ord)
+pub enum Verdict {
+    NotFlagged
+    Review
+    Risky
+}
+
+pub fn verdict_str(v: Verdict) -> str {
+    match v {
+        .NotFlagged => "NOT_FLAGGED",
+        .Review => "REVIEW",
+        .Risky => "RISKY",
+    }
+}
+
+pub fn verdict_max(a: Verdict, b: Verdict) -> Verdict {
+    if b > a { b } else { a }
+}
+
+pub struct SegInfo {
+    pub network: bool = false
+    pub upload: bool = false
+    pub fetch: bool = false
+    pub decoder: bool = false
+    pub interpreter_stdin: bool = false
+    pub executes: bool = false
+    pub secret: bool = false
+    pub sudo: bool = false
+    pub delete: bool = false
+    pub netcat: bool = false
+    pub find_root: Option<str> = .None
+}
+
+priv fn new_seg_info() -> SegInfo {
+    SegInfo {}
+}
+
+priv fn union_info(mut a: SegInfo, b: SegInfo) {
+    if b.network { a.network = true }
+    if b.upload { a.upload = true }
+    if b.fetch { a.fetch = true }
+    if b.decoder { a.decoder = true }
+    if b.interpreter_stdin { a.interpreter_stdin = true }
+    if b.executes { a.executes = true }
+    if b.secret { a.secret = true }
+    if b.sudo { a.sudo = true }
+    if b.delete { a.delete = true }
+    if b.netcat { a.netcat = true }
+    if a.find_root is .None {
+        if b.find_root is .Some(r) {
+            a.find_root = .Some(r.clone())
+        }
+    }
+}
+
+pub struct Segment {
+    pub text: str = ""
+    pub cmd: str = ""
+    pub verdict: Verdict = .NotFlagged
+    pub reasons: Vec<str> = []
+    pub info: SegInfo = SegInfo {}
+    pub pipeline: u64 = 0
+    pub writes_file: bool = false
+}
+
+priv fn seg_add_one(mut seg: Segment, verdict: Verdict, reason: str) {
+    if reason.len() == 0 { return }
+    if verdict > seg.verdict {
+        seg.verdict = verdict
+    }
+    for r in seg.reasons {
+        if r == reason { return }
+    }
+    seg.reasons.push(reason.clone())
+}
+
+priv fn seg_add_many(mut seg: Segment, verdict: Verdict, reasons: Vec<str>) {
+    if reasons.len() == 0 { return }
+    if verdict > seg.verdict {
+        seg.verdict = verdict
+    }
+    for r in reasons {
+        if r.len() == 0 { continue }
+        let found: bool = false
+        for existing in seg.reasons {
+            if existing == r {
+                found = true
+                break
+            }
+        }
+        if !found {
+            seg.reasons.push(r.clone())
+        }
+    }
+}
+
+pub struct AnalysisResult {
+    pub verdict: Verdict = .NotFlagged
+    pub reasons: Vec<str> = []
+    pub segments: Vec<Segment> = []
+    pub info: SegInfo = SegInfo {}
+}
+
+priv fn new_analysis_result() -> AnalysisResult {
+    AnalysisResult {}
+}
+
+priv fn result_absorb(mut dst: AnalysisResult, move other: AnalysisResult) {
+    let had_segs: bool = other.segments.len() > 0
+    let other_verdict: Verdict = other.verdict
+    let other_reasons: Vec<str> = other.reasons
+    let other_info: SegInfo = other.info
+    dst.segments.append_move(move other.segments)
+    if other_reasons.len() > 0 && !had_segs {
+        dst.segments.push(Segment {
+            text: "(nested command)",
+            cmd: "",
+            verdict: other_verdict,
+            reasons: other_reasons,
+            info: other_info.clone(),
+        })
+    }
+    union_info(mut dst.info, other_info)
+}
+
+@derive(Copy)
+pub struct Ctx {
+    pub net_subst: bool = false
+    pub secret_subst: bool = false
+    pub ps_net: bool = false
+}
+
+priv fn new_ctx() -> Ctx {
+    Ctx {}
+}
+
+pub struct Acc {
+    pub verdict: Verdict = .NotFlagged
+    pub reasons: Vec<str> = []
+}
+
+priv fn new_acc() -> Acc {
+    Acc {}
+}
+
+priv fn acc_add(mut acc: Acc, verdict: Verdict, reason: str) {
+    if reason.len() == 0 { return }
+    if verdict > acc.verdict {
+        acc.verdict = verdict
+    }
+    for r in acc.reasons {
+        if r == reason { return }
+    }
+    acc.reasons.push(reason.clone())
+}
+
+priv fn acc_add_many(mut acc: Acc, verdict: Verdict, reasons: Vec<str>) {
+    if reasons.len() == 0 { return }
+    if verdict > acc.verdict {
+        acc.verdict = verdict
+    }
+    for r in reasons {
+        if r.len() == 0 { continue }
+        let found: bool = false
+        for existing in acc.reasons {
+            if existing == r {
+                found = true
+                break
+            }
+        }
+        if !found {
+            acc.reasons.push(r.clone())
+        }
+    }
+}
+
+priv fn acc_into_result(move acc: Acc) -> (Verdict, Vec<str>) {
+    (acc.verdict, acc.reasons)
+}
+
+@derive(std.Json)
+pub struct DetailSeg {
+    pub command: str
+    pub verdict: str
+    pub reasons: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Detail {
+    pub command: str
+    pub verdict: str
+    pub reasons: Vec<str>
+    pub segments: Vec<DetailSeg>
+}
