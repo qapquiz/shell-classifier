@@ -4,10 +4,17 @@ namespace shell_classifier
 
 const MAX_DEPTH: u64 = 25
 
-priv fn command_names(s: str) -> Vec<str> {
-    let toks: Vec<str> = try { tokenize(s)? } catch {
+@derive(Copy, Eq)
+priv enum HeredocKind {
+    None
+    Shell
+    CodeInterp
+    Db
+}
+
+priv fn tokenize_or_split(s: str) -> Vec<str> {
+    try { tokenize(s)? } catch {
         ParseError {} => {
-            // fallback whitespace split
             let out: Vec<str> = []
             let b: [u8] = s
             let n: u64 = b.len()
@@ -21,30 +28,187 @@ priv fn command_names(s: str) -> Vec<str> {
             out
         },
     }
-    let names: Vec<str> = []
-    for t in toks {
-        if is_chain_sep(t) || is_pipe_sep(t) || is_punct_tok(t) { continue }
-        let tb: [u8] = t
-        if (tb.len() > 0 && tb[0] == '-') || is_assign_var(t) is .Some(_) || is_prefix_strip_word(t) { continue }
-        names.push(base_cmd(t))
-    }
-    names
 }
 
-priv fn has_heredoc_interp_head(heads: Vec<str>) -> bool {
-    for h in heads {
-        if is_interpreter(h) || h == "eval" || h == "xargs" || h == "source" || h == "." {
+priv fn interp_reads_stdin(cmd: str, args: [str]) -> bool {
+    let i: u64 = 0
+    let n: u64 = args.len()
+    let cmd_b: [u8] = cmd
+    let is_py: bool = bytes_starts_with(cmd_b, "python") || bytes_starts_with(cmd_b, "pypy")
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            return if i + 1 < n { args[i + 1] == "-" } else { true }
+        }
+        if a == "-" {
             return true
         }
+        if is_wrapper_inline_flag(cmd, a) {
+            return false
+        }
+        let ab: [u8] = a
+        if ab.len() >= 2 && ab[0] == '-' && ab[1] == '-' {
+            let (name, has_eq, _) = partition_eq(a)
+            if is_wrapper_inline_flag(cmd, name) || name == "--file" {
+                return false
+            }
+            if name == "--module" && is_py {
+                return false
+            }
+            if !has_eq && is_wrapper_long_opt(cmd, name) {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            for k in 1..ab.len() {
+                if is_wrapper_inline_short(cmd, ab[k]) { return false }
+                if is_py && ab[k] == 'm' { return false }
+            }
+            let vhit: Option<u64> = .None
+            for k in 1..ab.len() {
+                if is_wrapper_short_opt(cmd, ab[k]) {
+                    vhit = .Some(k)
+                    break
+                }
+            }
+            if vhit is .Some(vk) {
+                if vk < ab.len() - 1 { i += 1 } else { i += 2 }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        // First non-flag positional argument is a script file
+        return false
     }
-    false
+    true
 }
 
-priv fn has_heredoc_db_head(heads: Vec<str>) -> bool {
-    for h in heads {
-        if is_db_client(h) { return true }
+priv fn heredoc_segment_kind(seg_toks: [str]) -> HeredocKind {
+    let (words0, _, _) = split_redirects(seg_toks)
+    // Strip leading prefix words & assignments
+    let words: Vec<str> = []
+    let idx: u64 = 0
+    while idx < words0.len() {
+        let w = words0[idx]
+        if is_prefix_strip_word(w) || is_assign_var(w) is .Some(_) {
+            idx += 1
+            continue
+        }
+        break
     }
-    false
+    for j in idx..words0.len() {
+        words.push(words0[j].clone())
+    }
+    // Unwrap transparent wrappers (sudo, env, timeout, uv run, etc.)
+    let steps: u64 = 0
+    while words.len() > 0 && steps < 5 {
+        steps += 1
+        let head = base_cmd(words[0])
+        let head_a = alias_cmd(head)
+        if is_shell(head) || is_shell(head_a) || head == "eval" || head == "xargs" || head == "source" || head == "." {
+            return .Shell
+        }
+        if is_code_heredoc_interp(head) || is_code_heredoc_interp(head_a) {
+            let eff = if is_code_heredoc_interp(head) { head } else { head_a }
+            if interp_reads_stdin(eff, words.view_of()[1..words.len()]) {
+                return .CodeInterp
+            }
+            return .None
+        }
+        if is_db_client(head) || is_db_client(head_a) {
+            return .Db
+        }
+        let args_view = words.view_of()[1..words.len()]
+        match head {
+            "sudo" | "doas" | "pkexec" | "run0" | "env" | "nohup" | "setsid" | "time" | "nice" | "command" | "builtin" | "exec" | "unbuffer" | "stdbuf" => {
+                let (rest, _) = split_wrapper_opts(head, args_view)
+                let next_w: Vec<str> = []
+                let k: u64 = 0
+                while k < rest.len() && (is_prefix_strip_word(rest[k]) || is_assign_var(rest[k]) is .Some(_)) { k += 1 }
+                for j in k..rest.len() { next_w.push(rest[j].clone()) }
+                words = next_w
+            },
+            "timeout" => {
+                let (rest, _) = split_wrapper_opts(head, args_view)
+                if rest.len() > 0 && is_dur_token(rest[0]) {
+                    words = slice_vec_from(rest, 1)
+                } else {
+                    words = rest
+                }
+            },
+            "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" | "conda" | "mamba" | "micromamba" | "mise" | "asdf" => {
+                let (rest, _) = split_wrapper_opts(head, args_view)
+                if rest.len() > 0 {
+                    let sub = to_lower_ascii(rest[0])
+                    if sub == "run" || sub == "exec" {
+                        let inner = slice_vec_from(rest, 1)
+                        words = if inner.len() > 0 && inner[0] == "--" { slice_vec_from(inner, 1) } else { inner }
+                        continue
+                    }
+                }
+                break
+            },
+            _ => break,
+        }
+    }
+    .None
+}
+
+priv fn heredoc_target_kind(line: str, mstart: u64, mend: u64) -> HeredocKind {
+    let before = slice_str(line, 0, mstart)
+    let after = slice_str(line, mend, line.len())
+    let combined = "$before $after"
+    let toks = tokenize_or_split(combined)
+    let seg_toks: Vec<str> = []
+    let saw_db: bool = false
+    let saw_code: bool = false
+    for t in toks {
+        if is_chain_sep(t) || is_pipe_sep(t) || t == "(" || t == ")" {
+            if seg_toks.len() > 0 {
+                match heredoc_segment_kind(seg_toks.view_of()) {
+                    .Shell => return .Shell,
+                    .CodeInterp => saw_code = true,
+                    .Db => saw_db = true,
+                    .None => (),
+                }
+                seg_toks.clear()
+            }
+            continue
+        }
+        seg_toks.push(t.clone())
+    }
+    if seg_toks.len() > 0 {
+        match heredoc_segment_kind(seg_toks.view_of()) {
+            .Shell => return .Shell,
+            .CodeInterp => saw_code = true,
+            .Db => saw_db = true,
+            .None => (),
+        }
+    }
+    if saw_code { return .CodeInterp }
+    if saw_db { return .Db }
+    .None
+}
+
+priv fn inline_check_heredoc(text: str, ctx: Ctx) -> AnalysisResult {
+    let (sev, reasons) = inline_code_sev(text, ctx)
+    if sev == .NotFlagged {
+        return new_analysis_result()
+    }
+    AnalysisResult {
+        verdict: sev,
+        reasons: reasons.clone(),
+        segments: [Segment {
+            text: "(heredoc to interpreter)",
+            cmd: "",
+            verdict: sev,
+            reasons: reasons,
+        }],
+    }
 }
 
 priv fn sql_check_heredoc(text: str) -> AnalysisResult {
@@ -92,25 +256,26 @@ priv fn extract_heredocs(text: str, depth: u64, mut ctx: Ctx, mut nested: Vec<An
                     i += 1
                 }
                 if i < n { i += 1 }
-                let heads = command_names(slice_str(line, 0, mstart))
-                let heads2 = command_names(slice_str(line, mend, line.len()))
-                heads.append_move(move heads2)
+                let kind = heredoc_target_kind(line, mstart, mend)
                 let body_text = body.into_str_lossy()
-                if has_heredoc_interp_head(heads) {
-                    nested.push(analyze(body_text, depth + 1, mut ctx))
-                } else if has_heredoc_db_head(heads) {
-                    nested.push(sql_check_heredoc(body_text))
-                } else if has_devtcp(body_text) || has_forkbomb(body_text) {
-                    nested.push(AnalysisResult {
-                        verdict: .Risky,
-                        reasons: ["heredoc contains a network shell redirection / fork bomb"],
-                        segments: [Segment {
-                            text: "heredoc body",
-                            cmd: "",
-                            verdict: .Risky,
-                            reasons: ["heredoc contains a network shell redirection / fork bomb"],
-                        }],
-                    })
+                match kind {
+                    .Shell => nested.push(analyze(body_text, depth + 1, mut ctx)),
+                    .CodeInterp => nested.push(inline_check_heredoc(body_text, ctx)),
+                    .Db => nested.push(sql_check_heredoc(body_text)),
+                    .None => {
+                        if has_devtcp(body_text) || has_forkbomb(body_text) {
+                            nested.push(AnalysisResult {
+                                verdict: .Risky,
+                                reasons: ["heredoc contains a network shell redirection / fork bomb"],
+                                segments: [Segment {
+                                    text: "heredoc body",
+                                    cmd: "",
+                                    verdict: .Risky,
+                                    reasons: ["heredoc contains a network shell redirection / fork bomb"],
+                                }],
+                            })
+                        }
+                    },
                 }
                 continue
             }
@@ -270,10 +435,11 @@ priv fn absorb_into(mut seg: Segment, mut extras: Vec<Segment>, move r: Analysis
     }
 }
 
-priv fn split_redirects(tokens: [str]) -> (Vec<str>, Vec<(bool, str)>) {
-    // bool: true = write, false = read
+priv fn split_redirects(tokens: [str]) -> (Vec<str>, Vec<(bool, str)>, Vec<str>) {
+    // bool: true = write, false = read; third element = here-string bodies (<<<)
     let words: Vec<str> = Vec.with_capacity(tokens.len())
     let redirs: Vec<(bool, str)> = []
+    let herestrings: Vec<str> = []
     let i: u64 = 0
     let n: u64 = tokens.len()
     while i < n {
@@ -286,7 +452,14 @@ priv fn split_redirects(tokens: [str]) -> (Vec<str>, Vec<(bool, str)>) {
                     words.truncate(last_idx)
                 }
             }
-            if t == "<<" || t == "<<<" {
+            if t == "<<" {
+                i += 2
+                continue
+            }
+            if t == "<<<" {
+                if i + 1 < n {
+                    herestrings.push(tokens[i + 1].clone())
+                }
                 i += 2
                 continue
             }
@@ -314,7 +487,7 @@ priv fn split_redirects(tokens: [str]) -> (Vec<str>, Vec<(bool, str)>) {
         words.push(t.clone())
         i += 1
     }
-    (words, redirs)
+    (words, redirs, herestrings)
 }
 
 priv fn strip_prefix_words(words: Vec<str>, mut seg: Segment) -> Vec<str> {
@@ -400,7 +573,7 @@ priv fn lookup_rule_name(cmd: str, declined: bool) -> Option<str> {
 priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: bool) -> (Segment, Vec<Segment>) {
     let seg = Segment { text: if need_text { shlex_join(tokens) } else { "" } }
     let extras: Vec<Segment> = []
-    let (words0, redirs) = split_redirects(tokens)
+    let (words0, redirs, herestrings) = split_redirects(tokens)
     for (is_write, path) in redirs {
         if is_write {
             let (s, why) = write_target_sev(path)
@@ -460,6 +633,27 @@ priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: boo
         }
     } else {
         seg.cmd = if tokens.len() > 0 { base_cmd(tokens[0]) } else { "" }
+    }
+
+    // Analyze here-strings (<<<) passed into shells, interpreters, or DB clients
+    for hs in herestrings {
+        if seg.info.interpreter_stdin {
+            if is_shell(seg.cmd) {
+                let r = analyze(hs, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "${seg.cmd} <<<: ", ctx.detailed)
+            } else {
+                let (v, why) = inline_code_sev(hs, ctx)
+                seg_add_many(mut seg, v, why)
+            }
+        } else if is_db_client(seg.cmd) {
+            let (v, why) = sql_severity(hs)
+            if v != .NotFlagged {
+                let c = seg.cmd.clone()
+                seg_add_one(mut seg, v, "SQL via here-string into $c: $why")
+            }
+        } else if has_devtcp(hs) || has_forkbomb(hs) {
+            seg_add_one(mut seg, .Risky, "here-string contains a network shell redirection / fork bomb")
+        }
     }
 
     // Generic secret scan

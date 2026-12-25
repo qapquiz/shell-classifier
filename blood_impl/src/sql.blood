@@ -348,29 +348,28 @@ priv fn check_inline_risky(code: str) -> Option<str> {
         return .Some("network shell redirection (reverse shell pattern)")
     }
 
+    // 6 & 7. socket + subprocess/os.system/popen/exec/child_process/spawn (works across multiline heredocs too)
+    if has_word_cs(b, "socket") || has_word_cs(b, "Socket") {
+        let has_exec: bool = has_word_cs(b, "subprocess") || bytes_contains_str(b, "os.system") || has_word_cs(b, "popen") || has_word_cs(b, "exec") || has_word_cs(b, "child_process") || has_word_cs(b, "spawn")
+        if has_exec {
+            return .Some("reverse shell pattern")
+        }
+    }
+
+    // 8 & 9. http post / curl + secret word (works across multiline heredocs too)
+    let has_net_all: bool = bytes_contains_str(b, "requests.post") || has_word_cs(b, "urlopen") || bytes_contains_str(b, "fetch(") || bytes_contains_str(b, "axios.post") || bytes_contains_str(b, "http.Post") || has_word_cs(b, "curl")
+    if has_net_all {
+        let has_sec: bool = has_word_cs(b, "shadow") || has_word_cs(b, "id_rsa") || bytes_contains_str(b, ".env") || bytes_contains_str(b, ".aws") || bytes_contains_str(b, ".ssh") || has_word_cs(b, "credential") || has_word_cs(b, "token") || has_word_cs(b, "passwd")
+        if has_sec {
+            return .Some("sends secrets over the network")
+        }
+    }
+
     // Line-by-line checks for [^\n]* patterns
     let line_start: u64 = 0
     while line_start <= n {
         let line_end: u64 = if bytes_find_byte_from(b, '\n', line_start) is .Some(nl) { nl } else { n }
         let lb = b[line_start..line_end]
-
-        // 6 & 7. socket + subprocess/os.system/popen/exec/child_process/spawn on same line
-        let has_sock: bool = has_word_cs(lb, "socket") || has_word_cs(lb, "Socket")
-        if has_sock {
-            let has_exec: bool = has_word_cs(lb, "subprocess") || bytes_contains_str(lb, "os.system") || has_word_cs(lb, "popen") || has_word_cs(lb, "exec") || has_word_cs(lb, "child_process") || has_word_cs(lb, "spawn")
-            if has_exec {
-                return .Some("reverse shell pattern")
-            }
-        }
-
-        // 8 & 9. http post / curl + secret word on same line
-        let has_net: bool = bytes_contains_str(lb, "requests.post") || has_word_cs(lb, "urlopen") || bytes_contains_str(lb, "fetch(") || bytes_contains_str(lb, "axios.post") || bytes_contains_str(lb, "http.Post") || has_word_cs(lb, "curl")
-        if has_net {
-            let has_sec: bool = has_word_cs(lb, "shadow") || has_word_cs(lb, "id_rsa") || bytes_contains_str(lb, ".env") || bytes_contains_str(lb, ".aws") || bytes_contains_str(lb, ".ssh") || has_word_cs(lb, "credential") || has_word_cs(lb, "token") || has_word_cs(lb, "passwd")
-            if has_sec {
-                return .Some("sends secrets over the network")
-            }
-        }
 
         // 15. child_process ... \brm\s+-rf
         if bytes_contains_str(lb, "child_process") {
@@ -503,6 +502,149 @@ priv fn check_inline_risky(code: str) -> Option<str> {
         }
     }
 
+    // 18. List/tuple-form subprocess / spawn calls: ["rm", "-rf", "/"], ("rm", "-r", "-f", "~"), spawn("rm", ["-rf", "/"])
+    if check_list_form_danger(code) is .Some(why) {
+        return .Some(why)
+    }
+
+    .None
+}
+
+priv fn is_sys_dir_prefix(tok: [u8]) -> bool {
+    let dirs: [str; 8] = ["/etc", "/boot", "/usr", "/bin", "/sbin", "/var/lib", "/System", "/Library"]
+    for d in dirs {
+        let db: [u8] = d
+        if bytes_starts_with(tok, d) && (tok.len() == db.len() || tok[db.len()] == '/') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_quoted_str_at(b: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    // Returns (content_start, content_end, next_pos) for '...' or "..."
+    let n: u64 = b.len()
+    if pos >= n { return .None }
+    let q: u8 = b[pos]
+    if q != '\'' && q != '"' { return .None }
+    let i: u64 = pos + 1
+    while i < n {
+        if b[i] == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b[i] == q {
+            return .Some((pos + 1, i, i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn check_list_form_danger(code: str) -> Option<str> {
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == '[' || ch == '(' {
+            let p: u64 = skip_ws(b, i + 1)
+            if parse_quoted_str_at(b, p) is .Some((s0, e0, nxt0)) {
+                let first = b[s0..e0]
+                let is_sudo: bool = bytes_eq_str(first, "sudo")
+                let is_rm: bool = bytes_eq_str(first, "rm") || bytes_eq_str(first, "/bin/rm") || bytes_eq_str(first, "/usr/bin/rm")
+                let is_chmod: bool = bytes_eq_str(first, "chmod") || bytes_eq_str(first, "/bin/chmod") || bytes_eq_str(first, "/usr/bin/chmod")
+                let is_mkfs: bool = bytes_eq_str(first, "mkfs") || bytes_starts_with(first, "mkfs.") || bytes_starts_with(first, "/sbin/mkfs")
+                if is_sudo || is_rm || is_chmod || is_mkfs {
+                    // Collect up to 16 quoted string arguments (stepping into a nested '[' for spawn("rm", ["-rf", "/"]))
+                    let spans: Vec<(u64, u64)> = [(s0, e0)]
+                    let cur: u64 = nxt0
+                    let count: u64 = 1
+                    while count < 16 {
+                        cur = skip_ws(b, cur)
+                        if cur >= n || b[cur] != ',' { break }
+                        cur = skip_ws(b, cur + 1)
+                        if cur < n && b[cur] == '[' {
+                            cur = skip_ws(b, cur + 1)
+                        }
+                        if parse_quoted_str_at(b, cur) is .Some((si, ei, nxti)) {
+                            spans.push((si, ei))
+                            cur = nxti
+                            count += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let start_idx: u64 = 0
+                    if is_sudo && spans.len() >= 2 {
+                        start_idx = 1
+                    }
+                    let (hs, he) = spans[start_idx]
+                    let head = b[hs..he]
+                    if bytes_eq_str(head, "mkfs") || bytes_starts_with(head, "mkfs.") || bytes_starts_with(head, "/sbin/mkfs") {
+                        return .Some("formats a filesystem")
+                    }
+                    if bytes_eq_str(head, "rm") || bytes_eq_str(head, "/bin/rm") || bytes_eq_str(head, "/usr/bin/rm") {
+                        let has_r: bool = false
+                        let end_opts: bool = false
+                        let root_hit: bool = false
+                        let home_hit: bool = false
+                        let sys_hit: bool = false
+                        for j in (start_idx + 1)..spans.len() {
+                            let (ts, te) = spans[j]
+                            let tok = b[ts..te]
+                            if !end_opts && bytes_eq_str(tok, "--") {
+                                end_opts = true
+                                continue
+                            }
+                            if !end_opts && tok.len() >= 2 && tok[0] == '-' {
+                                if bytes_eq_str(tok, "--recursive") {
+                                    has_r = true
+                                } else if tok[1] != '-' {
+                                    for k in 1..tok.len() {
+                                        if tok[k] == 'r' || tok[k] == 'R' { has_r = true }
+                                    }
+                                }
+                                continue
+                            }
+                            if bytes_eq_str(tok, "/") || bytes_eq_str(tok, "/*") || bytes_eq_str(tok, "/.") {
+                                root_hit = true
+                            } else if bytes_eq_str(tok, "~") || bytes_eq_str(tok, "~/") || bytes_eq_str(tok, "~/*") {
+                                home_hit = true
+                            } else if is_sys_dir_prefix(tok) {
+                                sys_hit = true
+                            }
+                        }
+                        if has_r {
+                            if root_hit { return .Some("recursive delete of /") }
+                            if home_hit { return .Some("recursive delete of the home directory") }
+                            if sys_hit { return .Some("deletes system files") }
+                        }
+                    } else if bytes_eq_str(head, "chmod") || bytes_eq_str(head, "/bin/chmod") || bytes_eq_str(head, "/usr/bin/chmod") {
+                        let has_777: bool = false
+                        let has_root: bool = false
+                        for j in (start_idx + 1)..spans.len() {
+                            let (ts, te) = spans[j]
+                            let tok = b[ts..te]
+                            if tok.len() >= 3 && bytes_ends_with(tok, "777") {
+                                let all_oct: bool = true
+                                for k in 0..tok.len() {
+                                    if tok[k] < '0' || tok[k] > '7' { all_oct = false }
+                                }
+                                if all_oct { has_777 = true }
+                            } else if bytes_eq_str(tok, "/") || is_sys_dir_prefix(tok) {
+                                has_root = true
+                            }
+                        }
+                        if has_777 && has_root {
+                            return .Some("world-writable permissions on a system path")
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
     .None
 }
 

@@ -9,10 +9,17 @@ priv fn is_shell(cmd: str) -> bool {
     }
 }
 
-priv fn is_interpreter(cmd: str) -> bool {
-    if is_shell(cmd) { return true }
+priv fn is_code_heredoc_interp(cmd: str) -> bool {
     match cmd {
-        "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "php" | "lua" | "luajit" | "Rscript" | "powershell" | "pwsh" | "tclsh" | "wish" | "expect" | "awk" | "gawk" | "mawk" | "nawk" | "sed" | "deno" | "bun" | "ts-node" | "tsx" | "irb" => true,
+        "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "php" | "lua" | "luajit" | "Rscript" | "powershell" | "pwsh" | "tclsh" | "wish" | "expect" | "deno" | "bun" | "ts-node" | "tsx" | "irb" => true,
+        _ => false,
+    }
+}
+
+priv fn is_interpreter(cmd: str) -> bool {
+    if is_shell(cmd) || is_code_heredoc_interp(cmd) { return true }
+    match cmd {
+        "awk" | "gawk" | "mawk" | "nawk" | "sed" => true,
         _ => false,
     }
 }

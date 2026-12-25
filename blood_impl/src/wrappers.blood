@@ -309,7 +309,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
     let i: u64 = 0
     let n: u64 = args.len()
     let cmd_b: [u8] = cmd
-    let is_py: bool = bytes_starts_with(cmd_b, "python")
+    let is_py: bool = bytes_starts_with(cmd_b, "python") || bytes_starts_with(cmd_b, "pypy")
     let is_pwsh: bool = bytes_starts_with(cmd_b, "pwsh") || cmd == "powershell"
 
     while i < n {
@@ -458,6 +458,16 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             let out: Vec<str> = ["pip"]
             out.append_move(move after)
             return out
+        }
+        if m == "http.server" || m == "SimpleHTTPServer" || m == "CGIHTTPServer" {
+            let is_help: bool = false
+            for a in after {
+                if a == "-h" || a == "--help" { is_help = true }
+            }
+            if !is_help {
+                seg.info.network = true
+                seg_add_one(mut seg, .Review, "starts an HTTP server exposing local files over the network ($m)")
+            }
         }
         return []
     }
