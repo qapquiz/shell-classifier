@@ -224,32 +224,430 @@ priv fn match_paren(b: [u8], open_pos: u64) -> Option<u64> {
     .None
 }
 
-// Search for (?<!<)<<(?!<)-?\s*\\?['"]?([A-Za-z_][A-Za-z0-9_]*)
-priv fn find_heredoc(line: str) -> Option<(u64, u64, str)> {
+priv fn arith_spans(line: str) -> Vec<(u64, u64)> {
     let b: [u8] = line
     let n: u64 = b.len()
-    if n < 3 { return .None }
+    let spans: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while bytes_find_from(b, "((", pos) is .Some(k) {
+        if match_paren(b, k) is .Some(end_p) {
+            spans.push((k, end_p))
+            pos = end_p + 1
+        } else {
+            spans.push((k, n))
+            break
+        }
+    }
+    spans
+}
+
+priv fn is_heredoc_word_stop(c: u8) -> bool {
+    is_ascii_space(c) || c == ';' || c == '&' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')'
+}
+
+// Find all unquoted, non-arithmetic heredoc operators on one line: (mstart, mend, delim, quoted).
+priv fn heredoc_ops(line: str) -> Vec<(u64, u64, str, bool)> {
+    let b: [u8] = line
+    let n: u64 = b.len()
+    let ops: Vec<(u64, u64, str, bool)> = []
+    if n < 3 { return ops }
+    let arith: Option<Vec<(u64, u64)>> = .None
     let i: u64 = 0
     while i + 2 < n {
         if b[i] == '<' && b[i + 1] == '<' {
             let prev_lt: bool = i > 0 && b[i - 1] == '<'
             let next_lt: bool = i + 2 < n && b[i + 2] == '<'
-            if !prev_lt && !next_lt {
-                let k: u64 = i + 2
-                if k < n && b[k] == '-' { k += 1 }
-                while k < n && is_ascii_space(b[k]) { k += 1 }
-                if k < n && b[k] == '\\' { k += 1 }
-                if k < n && (b[k] == '\'' || b[k] == '"') { k += 1 }
-                if k < n && (is_ascii_alpha(b[k]) || b[k] == '_') {
-                    let dstart: u64 = k
-                    while k < n && (is_ascii_alnum(b[k]) || b[k] == '_') { k += 1 }
-                    return .Some((i, k, slice_str(line, dstart, k)))
+            if !prev_lt && !next_lt && !in_quote(line, i) {
+                let in_arith: bool = false
+                if arith is .None {
+                    arith = .Some(arith_spans(line))
+                }
+                if arith is .Some(spans) {
+                    for (a, e) in spans {
+                        if i >= a && i <= e {
+                            in_arith = true
+                            break
+                        }
+                    }
+                }
+                if !in_arith {
+                    let k: u64 = i + 2
+                    if k < n && b[k] == '-' { k += 1 }
+                    while k < n && (b[k] == ' ' || b[k] == '\t') { k += 1 }
+                    let wstart: u64 = k
+                    let delim_buf = std.bytes.Bytes.with_capacity(16)
+                    let quoted: bool = false
+                    while k < n {
+                        let c: u8 = b[k]
+                        if c == '\'' {
+                            quoted = true
+                            k += 1
+                            while k < n && b[k] != '\'' && b[k] != '\n' {
+                                delim_buf.push_byte(b[k])
+                                k += 1
+                            }
+                            if k < n && b[k] == '\'' { k += 1 }
+                            continue
+                        }
+                        if c == '"' {
+                            quoted = true
+                            k += 1
+                            while k < n && b[k] != '"' && b[k] != '\n' {
+                                if b[k] == '\\' && k + 1 < n {
+                                    delim_buf.push_byte(b[k + 1])
+                                    k += 2
+                                } else {
+                                    delim_buf.push_byte(b[k])
+                                    k += 1
+                                }
+                            }
+                            if k < n && b[k] == '"' { k += 1 }
+                            continue
+                        }
+                        if c == '\\' && k + 1 < n {
+                            quoted = true
+                            delim_buf.push_byte(b[k + 1])
+                            k += 2
+                            continue
+                        }
+                        if is_heredoc_word_stop(c) { break }
+                        delim_buf.push_byte(c)
+                        k += 1
+                    }
+                    if k > wstart {
+                        ops.push((i, k, delim_buf.into_str_lossy(), quoted))
+                        i = k
+                        continue
+                    }
                 }
             }
         }
         i += 1
     }
-    .None
+    ops
+}
+
+priv fn join_continuations(text: str) -> str {
+    let b: [u8] = text
+    if !bytes_contains_str(b, "\\\n") {
+        return text.clone()
+    }
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let sq: bool = false
+    let dq: bool = false
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' && !sq {
+            if i + 1 < n && b[i + 1] == '\n' {
+                i += 2
+                continue
+            }
+            out.push_byte(c)
+            if i + 1 < n {
+                out.push_byte(b[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if c == '\'' && !dq {
+            sq = !sq
+        } else if c == '"' && !sq {
+            dq = !dq
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10u8).to_u64() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10u8).to_u64() }
+    0
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u64) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        if cp >= 0xD800 && cp <= 0xDFFF { return }
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn ansi_c_decode(body: str) -> str {
+    let b: [u8] = body
+    let n: u64 = b.len()
+    if bytes_find_byte_from(b, '\\', 0) is .None {
+        return body.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '\\' && i + 1 < n {
+            let e: u8 = b[i + 1]
+            if e == 'x' && i + 2 < n && is_hex_digit(b[i + 2]) {
+                let v: u64 = hex_val(b[i + 2])
+                let k: u64 = i + 3
+                if k < n && is_hex_digit(b[k]) {
+                    v = v * 16 + hex_val(b[k])
+                    k += 1
+                }
+                push_utf8_cp(mut out, v)
+                i = k
+                continue
+            }
+            if (e == 'u' || e == 'U') && i + 2 < n && is_hex_digit(b[i + 2]) {
+                let max_d: u64 = if e == 'u' { 4 } else { 8 }
+                let v: u64 = 0
+                let k: u64 = i + 2
+                let cnt: u64 = 0
+                while k < n && cnt < max_d && is_hex_digit(b[k]) {
+                    v = v * 16 + hex_val(b[k])
+                    k += 1
+                    cnt += 1
+                }
+                push_utf8_cp(mut out, v)
+                i = k
+                continue
+            }
+            if e >= '0' && e <= '7' {
+                let v: u64 = (e - '0').to_u64()
+                let k: u64 = i + 2
+                let cnt: u64 = 1
+                while k < n && cnt < 3 && b[k] >= '0' && b[k] <= '7' {
+                    v = v * 8 + (b[k] - '0').to_u64()
+                    k += 1
+                    cnt += 1
+                }
+                push_utf8_cp(mut out, v & 0xFF)
+                i = k
+                continue
+            }
+            if e == 'c' && i + 2 < n {
+                let cv: u8 = b[i + 2] & 0x1Fu8
+                out.push_byte(cv)
+                i += 3
+                continue
+            }
+            match e {
+                'n' => out.push_byte('\n'),
+                't' => out.push_byte('\t'),
+                'r' => out.push_byte('\r'),
+                'a' => out.push_byte(7u8),
+                'b' => out.push_byte(8u8),
+                'e' | 'E' => out.push_byte(27u8),
+                'f' => out.push_byte(12u8),
+                'v' => out.push_byte(11u8),
+                '\\' => out.push_byte('\\'),
+                '\'' => out.push_byte('\''),
+                '"' => out.push_byte('"'),
+                '?' => out.push_byte('?'),
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(e)
+                },
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_brace_stop(c: u8) -> bool {
+    is_ascii_space(c) || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '(' || c == ')' || c == '\'' || c == '"' || c == '`'
+}
+
+priv fn normalize_words(text: str, mut ctx: Ctx) -> str {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if bytes_find_byte_from(b, '$', 0) is .None && bytes_find_byte_from(b, '{', 0) is .None {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let sq: bool = false
+    let dq: bool = false
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\\' && !sq {
+            out.push_byte(c)
+            if i + 1 < n {
+                out.push_byte(b[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if !sq && !dq && c == '$' && i + 1 < n && b[i + 1] == '\'' {
+            let k: u64 = i + 2
+            while k < n && b[k] != '\'' {
+                k += if b[k] == '\\' && k + 1 < n { 2 } else { 1 }
+            }
+            let decoded = ansi_c_decode(slice_str(text, i + 2, k))
+            out.push_str(shlex_quote(decoded))
+            i = if k < n { k + 1 } else { n }
+            continue
+        }
+        if !sq && !dq && c == '$' && i + 1 < n && b[i + 1] == '"' {
+            i += 1
+            continue
+        }
+        if !sq && !dq && c == '$' {
+            // $IFS(?![A-Za-z0-9_]) | ${IFS[^}]*}
+            if bytes_starts_with(b[i..n], r"$IFS") {
+                let after = i + 4
+                if after == n || !is_word_byte(b[after]) {
+                    out.push_byte(' ')
+                    i = after
+                    continue
+                }
+            } else if bytes_starts_with(b[i..n], r"${IFS") {
+                if bytes_find_byte_from(b, '}', i + 5) is .Some(end_b) {
+                    out.push_byte(' ')
+                    i = end_b + 1
+                    continue
+                }
+            }
+        }
+        if !sq && !dq && c == '{' && (i == 0 || b[i - 1] != '$') {
+            let d: u64 = 0
+            let k: u64 = i
+            let top_comma: bool = false
+            while k < n && !is_brace_stop(b[k]) {
+                if b[k] == '{' {
+                    d += 1
+                } else if b[k] == '}' {
+                    if d == 0 { break }
+                    d -= 1
+                    if d == 0 { break }
+                } else if b[k] == ',' && d == 1 {
+                    top_comma = true
+                }
+                k += 1
+            }
+            if k < n && d == 0 && top_comma {
+                let grp = slice_str(text, i, k + 1)
+                if !vec_contains_str(ctx.brace_groups, grp) {
+                    ctx.brace_groups.push(move grp)
+                }
+            }
+        }
+        if c == '\'' && !dq {
+            sq = !sq
+        } else if c == '"' && !sq {
+            dq = !dq
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn split_top_commas(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let parts: Vec<str> = []
+    let d: u64 = 0
+    let start: u64 = 0
+    for i in 0..n {
+        let ch: u8 = b[i]
+        if ch == '{' {
+            d += 1
+        } else if ch == '}' && d > 0 {
+            d -= 1
+        } else if ch == ',' && d == 0 {
+            parts.push(slice_str(s, start, i))
+            start = i + 1
+        }
+    }
+    parts.push(slice_str(s, start, n))
+    parts
+}
+
+priv fn brace_expand(word: str, limit: u64) -> Vec<str> {
+    let b: [u8] = word
+    let n: u64 = b.len()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let have_start: bool = false
+    for i in 0..n {
+        let ch: u8 = b[i]
+        if ch == '{' && (i == 0 || b[i - 1] != '$') {
+            if depth == 0 {
+                start = i
+                have_start = true
+            }
+            depth += 1
+        } else if ch == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 && have_start {
+                let parts = split_top_commas(slice_str(word, start + 1, i))
+                if parts.len() > 1 {
+                    let pfx = slice_str(word, 0, start)
+                    let sfx = slice_str(word, i + 1, n)
+                    let out: Vec<str> = []
+                    for p in parts {
+                        let sub = brace_expand("$pfx$p$sfx", limit)
+                        for e in move sub {
+                            out.push(move e)
+                            if out.len() >= limit { return out }
+                        }
+                    }
+                    return out
+                }
+            }
+        }
+    }
+    [word.clone()]
+}
+
+priv fn expand_braces(tokens: [str], ctx: Ctx) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(tokens.len())
+    if ctx.brace_groups.len() == 0 {
+        for t in tokens { out.push(t.clone()) }
+        return out
+    }
+    for t in tokens {
+        let tb: [u8] = t
+        let matched: bool = false
+        if bytes_find_byte_from(tb, '{', 0) is .Some(_) {
+            for g in ctx.brace_groups {
+                if bytes_contains_str(tb, g) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            let expanded = brace_expand(t, 64)
+            for e in move expanded {
+                if e.len() > 0 { out.push(move e) }
+            }
+        } else {
+            out.push(t.clone())
+        }
+    }
+    out
 }
 
 priv fn has_devtcp(text: str) -> bool {

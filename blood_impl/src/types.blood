@@ -63,6 +63,8 @@ pub struct Segment {
     pub info: SegInfo = SegInfo {}
     pub pipeline: u64 = 0
     pub writes_file: bool = false
+    pub interp: str = ""
+    pub xargs: bool = false
 }
 
 priv fn seg_add_one(mut seg: Segment, verdict: Verdict, reason: str) {
@@ -123,12 +125,13 @@ priv fn result_absorb(mut dst: AnalysisResult, move other: AnalysisResult) {
     union_info(mut dst.info, other_info)
 }
 
-@derive(Copy)
 pub struct Ctx {
     pub net_subst: bool = false
     pub secret_subst: bool = false
     pub ps_net: bool = false
+    pub ps_exec: bool = false
     pub detailed: bool = false
+    pub brace_groups: Vec<str> = []
 }
 
 priv fn new_ctx(detailed: bool) -> Ctx {

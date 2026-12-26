@@ -111,11 +111,18 @@ priv fn is_octal_world_writable(mode: str) -> bool {
 
 priv fn is_suid_sgid_mode(mode: str) -> bool {
     let b: [u8] = mode
-    // 4-digit octal with SUID/SGID bits set (2xxx, 3xxx, 4xxx, 5xxx, 6xxx, 7xxx)
-    if b.len() == 4 && b[0] >= '2' && b[0] <= '7' && b[1] >= '0' && b[1] <= '7' && b[2] >= '0' && b[2] <= '7' && b[3] >= '0' && b[3] <= '7' {
-        return true
+    // 4- or 5-digit octal with SUID/SGID bits set (2xxx..7xxx or 0[2-7]xxx)
+    let all_oct: bool = b.len() == 4 || b.len() == 5
+    if all_oct {
+        for i in 0..b.len() {
+            if b[i] < '0' || b[i] > '7' { all_oct = false; break }
+        }
+        if all_oct {
+            let sp: u8 = b[b.len() - 4]
+            if sp >= '2' && sp <= '7' { return true }
+        }
     }
-    // Symbolic +s or =...s (e.g. u+s, g+s, a+s, +s, u=rws)
+    // Symbolic +s or =...s (e.g. u+s, g+rs, a+s, +s, u=rws)
     let op_add: bool = false
     for i in 0..b.len() {
         let c: u8 = b[i]
@@ -593,9 +600,24 @@ priv fn rule_telnet(mut seg: Segment) -> (Verdict, Vec<str>) {
     (.NotFlagged, [])
 }
 
-priv fn rule_scp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+priv fn first_ws_word(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && is_ascii_space(b[i]) { i += 1 }
+    let st: u64 = i
+    while i < b.len() && !is_ascii_space(b[i]) { i += 1 }
+    if i > st { slice_str(s, st, i) } else { "" }
+}
+
+priv fn rule_scp(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
     seg.info.network = true
     seg.info.upload = true
+    ssh_option_commands(args, mut seg, depth, mut ctx, mut extras)
+    if opt_value(args, ["-S"]) is .Some(prog) {
+        let fw = base_cmd(first_ws_word(prog))
+        let floor_msg: str = if fw == "ssh" { "" } else { "scp -S runs a program instead of ssh" }
+        run_nested(mut seg, mut extras, prog, depth, mut ctx, "scp -S: ", floor_msg)
+    }
     let acc = new_acc()
     let short_tbl: [(u8, str); 23] = [
         ('i', "id"), ('P', "v"), ('o', "v"), ('c', "v"), ('F', "v"), ('l', "v"), ('S', "v"), ('B', "v"),
@@ -616,15 +638,15 @@ priv fn rule_scp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
     acc_into_result(move acc)
 }
 
-priv fn rule_rsync(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+priv fn rule_rsync(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
     seg.info.network = true
     let acc = new_acc()
     let short_tbl: [(u8, str); 10] = [
-        ('e', "v"), ('b', "v?"), ('M', "v"), ('f', "v"), ('A', "f"), ('X', "f"), ('I', "f"), ('n', "f"), ('z', "f"), ('v', "f")
+        ('e', "rsh"), ('b', "v?"), ('M', "v"), ('f', "v"), ('A', "f"), ('X', "f"), ('I', "f"), ('n', "f"), ('z', "f"), ('v', "f")
     ]
     let long_tbl: [(str, str); 36] = [
         ("--exclude", "v"), ("--include", "v"), ("--filter", "v"), ("--files-from", "v"), ("--chmod", "v"),
-        ("--chown", "v"), ("--usermap", "v"), ("--groupmap", "v"), ("--rsh", "v"), ("--rsync-path", "v"),
+        ("--chown", "v"), ("--usermap", "v"), ("--groupmap", "v"), ("--rsh", "rsh"), ("--rsync-path", "rpath"),
         ("--password-file", "id"), ("--config", "v"), ("--write-batch", "v"), ("--only-write-batch", "v"),
         ("--read-batch", "v"), ("--iconv", "v"), ("--max-size", "v"), ("--min-size", "v"),
         ("--skip-compress", "v"), ("--compress-level", "v"), ("--out-format", "v"), ("--log-file", "v"),
@@ -635,7 +657,34 @@ priv fn rule_rsync(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
     ]
     let ops: Vec<str> = []
     for (k_opt, val) in scan_opts(args, short_tbl, long_tbl) {
-        if k_opt is .None {
+        if k_opt is .Some(kind) {
+            if kind == "rsh" {
+                let fw = base_cmd(first_ws_word(val))
+                let benign: bool = fw == "ssh" || fw == "rsh" || fw == "autossh"
+                let clip = if val.len() > 60 { slice_str(val, 0, 60) } else { val.clone() }
+                let floor_msg: str = if benign { "" } else { "rsync -e runs a program instead of ssh ($clip)" }
+                run_nested(mut seg, mut extras, val, depth, mut ctx, "rsync -e: ", floor_msg)
+            } else if kind == "rpath" {
+                let ws_toks: Vec<str> = []
+                let vb: [u8] = val
+                let i: u64 = 0
+                while i < vb.len() {
+                    while i < vb.len() && is_ascii_space(vb[i]) { i += 1 }
+                    let st: u64 = i
+                    while i < vb.len() && !is_ascii_space(vb[i]) { i += 1 }
+                    if i > st {
+                        let w = slice_str(val, st, i)
+                        if w != "sudo" && w != "doas" && w != "-n" {
+                            ws_toks.push(move w)
+                        }
+                    }
+                }
+                let plain_rsync: bool = ws_toks.len() == 1 && base_cmd(ws_toks[0]) == "rsync"
+                if !plain_rsync {
+                    run_nested(mut seg, mut extras, val, depth, mut ctx, "rsync --rsync-path (remote): ", "rsync --rsync-path runs a command on the remote host")
+                }
+            }
+        } else {
             if is_sensitive(val) { acc_add(mut acc, .Risky, "syncs sensitive file to/from a remote host ($val)") }
             if is_block_device(val) { acc_add(mut acc, .Risky, "syncs raw block device ($val)") }
             ops.push(val.clone())
@@ -671,9 +720,10 @@ priv fn rule_rsync(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
     acc_into_result(move acc)
 }
 
-priv fn rule_sftp(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+priv fn rule_sftp(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
     seg.info.network = true
     seg.info.upload = true
+    ssh_option_commands(args, mut seg, depth, mut ctx, mut extras)
     let acc = new_acc()
     for t in operands(args, ["-b", "-P", "-i", "-o", "-R", "-F", "-B", "-D", "-l", "-s"]) {
         if is_sensitive(t) { acc_add(mut acc, .Risky, "transfers sensitive file over sftp ($t)") }
@@ -686,6 +736,11 @@ priv fn rule_source(args: [str], mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<st
     let ops = operands(args, [])
     if ops.len() == 0 { return (.NotFlagged, []) }
     let p = ops[0]
+    if is_stdin_path(p) {
+        seg.info.interpreter_stdin = true
+        seg.interp = "sh"
+        return (.NotFlagged, [])
+    }
     if p == "__PSUBST__" {
         return (if ctx.ps_net { .Risky } else { .Review }, ["sources the output of a process substitution"])
     }
@@ -697,6 +752,87 @@ priv fn rule_source(args: [str], mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<st
     (.NotFlagged, [])
 }
 
+priv fn rule_trap(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let ops: Vec<str> = []
+    for a in args {
+        if a != "--" { ops.push(a.clone()) }
+    }
+    if ops.len() < 2 { return (.NotFlagged, []) }
+    let o0 = ops[0]
+    if o0 == "-l" || o0 == "-p" || o0 == "-P" || o0 == "-" {
+        return (.NotFlagged, [])
+    }
+    run_nested(mut seg, mut extras, o0, depth, mut ctx, "trap: ", "")
+    (.NotFlagged, [])
+}
+
+priv fn rule_zip(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    for prog in multi_opt_values(args, ["-TT"], ["--unzip-command"]) {
+        run_nested(mut seg, mut extras, prog, depth, mut ctx, "zip -TT: ", "zip -TT runs a command to test the archive")
+    }
+    (.NotFlagged, [])
+}
+
+priv fn vim_find_bang(cmd: str) -> Option<str> {
+    // (?:^|[|:\s])(?:r(?:ead)?\s*|w(?:rite)?\s*|\d*,?\d*)?!(.*)
+    let b: [u8] = cmd
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        if i == 0 || b[i - 1] == '|' || b[i - 1] == ':' || is_ascii_space(b[i - 1]) {
+            let p: u64 = i
+            if bytes_starts_with(b[p..n], "read") {
+                p = skip_ws(b, p + 4)
+            } else if bytes_starts_with(b[p..n], "write") {
+                p = skip_ws(b, p + 5)
+            } else if p < n && (b[p] == 'r' || b[p] == 'w') && p + 1 < n && (is_ascii_space(b[p + 1]) || b[p + 1] == '!') {
+                p = skip_ws(b, p + 1)
+            } else {
+                while p < n && is_ascii_digit(b[p]) { p += 1 }
+                if p < n && b[p] == ',' { p += 1 }
+                while p < n && is_ascii_digit(b[p]) { p += 1 }
+            }
+            if p < n && b[p] == '!' {
+                return .Some(slice_str(cmd, p + 1, n))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn rule_vim(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let cmds: Vec<str> = []
+    let n: u64 = args.len()
+    for k in 0..n {
+        let a = args[k]
+        let ab: [u8] = a
+        if ab.len() > 1 && ab[0] == '+' {
+            cmds.push(slice_str(a, 1, ab.len()))
+        } else if (a == "-c" || a == "--cmd") && k + 1 < n {
+            cmds.push(args[k + 1].clone())
+        }
+    }
+    let acc = new_acc()
+    for c in cmds {
+        if vim_find_bang(c) is .Some(sh_cmd) {
+            acc_add(mut acc, .Review, "vim runs a shell command (:!)")
+            let r = analyze(sh_cmd, depth + 1, mut ctx)
+            absorb_into(mut seg, mut extras, move r, "vim :!: ", ctx.detailed)
+        } else {
+            let cb: [u8] = c
+            let kws: [str; 11] = ["system", "systemlist", "terminal", "term", "py", "py3", "python", "python3", "lua", "perl", "ruby"]
+            for kw in kws {
+                if has_word_cs(cb, kw) {
+                    acc_add(mut acc, .Review, "vim command runs code")
+                    break
+                }
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
 priv fn rule_export(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
     let acc = new_acc()
     let ops = operands(args, ["-n", "-f", "-p"])
@@ -705,11 +841,13 @@ priv fn rule_export(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
         acc_add(mut acc, .Review, "prints the environment (may expose secrets)")
     }
     for a in args {
-        if is_assign_var(a) is .Some(name) {
-            if is_hist_env(name) {
-                acc_add(mut acc, .Review, "sets $name (disables shell history)")
-            } else if is_sensitive_env(name) {
-                acc_add(mut acc, .Review, "overrides $name (code injection vector)")
+        if is_bash_func_assign(a) {
+            acc_add(mut acc, .Review, "exports a bash function through the environment (BASH_FUNC_*)")
+            continue
+        }
+        if parse_assign(a) is .Some((name, val)) {
+            if env_assign_sev(name, val) is .Some((v, why)) {
+                acc_add(mut acc, v, why)
             } else if is_secret_var_name(name) {
                 seg.info.secret = true
                 acc_add(mut acc, .Review, "exports a secret-looking variable ($name)")
@@ -841,18 +979,13 @@ priv fn rule_echo(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
 }
 
 priv fn rule_alias(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
-    let acc = new_acc()
     for a in args {
-        let ab: [u8] = a
-        if ab.len() > 0 && ab[0] == '-' { continue }
-        let (_, has_eq, rhs) = partition_eq(a)
-        if has_eq && rhs.len() > 0 {
-            acc_add(mut acc, .Review, "defines a shell alias")
-            let r = analyze(rhs, depth + 1, mut ctx)
-            absorb_into(mut seg, mut extras, move r, "alias: ", ctx.detailed)
+        let (name, has_eq, rhs) = partition_eq(a)
+        if has_eq && !is_blank(rhs) {
+            run_nested(mut seg, mut extras, rhs, depth, mut ctx, "alias $name: ", "")
         }
     }
-    acc_into_result(move acc)
+    (.NotFlagged, [])
 }
 
 priv fn rule_printenv(mut seg: Segment) -> (Verdict, Vec<str>) {
@@ -860,33 +993,96 @@ priv fn rule_printenv(mut seg: Segment) -> (Verdict, Vec<str>) {
     (.Review, ["prints the environment (may expose secrets)"])
 }
 
+priv fn is_kill_sig_flag(a: str) -> bool {
+    // ^-(?:[A-Za-z][A-Za-z0-9+-]*|\d+)$
+    let b: [u8] = a
+    if b.len() < 2 || b[0] != '-' { return false }
+    if is_ascii_digit(b[1]) {
+        for i in 2..b.len() {
+            if !is_ascii_digit(b[i]) { return false }
+        }
+        return true
+    }
+    if is_ascii_alpha(b[1]) {
+        for i in 2..b.len() {
+            let c: u8 = b[i]
+            if !(is_ascii_alnum(c) || c == '+' || c == '-') { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_neg_digits(a: str) -> bool {
+    let b: [u8] = a
+    if b.len() < 2 || b[0] != '-' { return false }
+    for i in 1..b.len() {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
 priv fn rule_kill(args: [str]) -> (Verdict, Vec<str>) {
     let acc = new_acc()
-    let sig = to_upper_ascii(opt_value(args, ["-s", "--signal"]) ?? "")
-    let joined = join_slice(args, " ")
-    let jb: [u8] = joined
-    let force: bool = slice_contains_str(args, "-9") || bytes_contains_str(sig, "KILL") || bytes_contains_str(jb, "-9") || bytes_contains_str(jb, "-KILL") || bytes_contains_str(jb, "-SIGKILL")
-    let numeric: Vec<str> = []
-    for a in args {
-        if is_signed_int(a) { numeric.push(a.clone()) }
+    if args.len() > 0 {
+        let a0 = args[0]
+        if a0 == "-l" || a0 == "-L" || a0 == "--list" || a0 == "--table" {
+            return acc_into_result(move acc)
+        }
     }
-    let start: u64 = if numeric.len() > 0 {
-        let n0b: [u8] = numeric[0]
-        if n0b[0] == '-' { 1 } else { 0 }
-    } else { 0 }
-    for i in start..numeric.len() {
-        let t = numeric[i]
-        let tb: [u8] = t
-        let stripped: str = if tb[0] == '-' { slice_str(t, 1, tb.len()) } else { t.clone() }
-        if stripped == "1" || stripped == "0" {
+    let sig: str = ""
+    let targets: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..n { targets.push(args[j].clone()) }
+            break
+        }
+        if a == "-s" || a == "--signal" || a == "-n" {
+            sig = if i + 1 < n { args[i + 1].clone() } else { "" }
+            i += 2
+            continue
+        }
+        let ab: [u8] = a
+        if bytes_starts_with(ab, "--signal=") {
+            let (_, _, v) = partition_eq(a)
+            sig = v
+        } else if sig.len() == 0 && targets.len() == 0 && is_kill_sig_flag(a) {
+            sig = slice_str(a, 1, ab.len())
+        } else {
+            targets.push(a.clone())
+        }
+        i += 1
+    }
+    let sig_up = to_upper_ascii(sig)
+    let sb: [u8] = sig_up
+    let sig_core: str = if bytes_starts_with(sb, "SIG") { slice_str(sig_up, 3, sb.len()) } else { sig_up }
+    let force: bool = sig_core == "9" || sig_core == "KILL"
+    for t in targets {
+        if t == "0" || t == "1" || t == "-1" {
             acc_add(mut acc, .Risky, "kills init/all processes (kill $t)")
-        } else if tb[0] == '-' {
+        } else if is_neg_digits(t) {
             acc_add(mut acc, .Risky, "kills an entire process group")
         } else if force {
             acc_add(mut acc, .Review, "sends SIGKILL")
         }
     }
     acc_into_result(move acc)
+}
+
+priv fn rule_init(args: [str]) -> (Verdict, Vec<str>) {
+    let ops = plain_ops(args)
+    if ops.len() == 0 { return (.NotFlagged, []) }
+    let o0 = ops[0]
+    if o0 == "0" || o0 == "6" {
+        return (.Risky, ["init $o0 powers off / reboots the machine"])
+    }
+    match to_lower_ascii(o0) {
+        "1" | "s" | "single" | "2" | "3" | "4" | "5" | "emergency" | "rescue" => (.Review, ["init $o0 switches the runlevel"]),
+        _ => (.NotFlagged, []),
+    }
 }
 
 priv fn rule_pkill(args: [str]) -> (Verdict, Vec<str>) {
@@ -939,8 +1135,64 @@ priv fn rule_crontab(args: [str]) -> (Verdict, Vec<str>) {
     (.NotFlagged, [])
 }
 
-priv fn rule_tar(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+priv fn is_compressor_prog(cmd: str) -> bool {
+    match cmd {
+        "gzip" | "pigz" | "bzip2" | "pbzip2" | "lbzip2" | "xz" | "pixz" | "zstd" | "pzstd" | "lz4" | "lzip" | "plzip" | "lzop" | "lzma" | "brotli" | "compress" | "gunzip" | "unzstd" | "unxz" => true,
+        _ => false,
+    }
+}
+
+priv fn tar_exec_opts(args: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        let (name, has_eq, val) = partition_eq(a)
+        if name == "--to-command" || name == "--use-compress-program" || name == "--rsh-command" || name == "--info-script" || name == "--new-volume-script" || name == "--checkpoint-action" {
+            let v: str = if has_eq {
+                val
+            } else {
+                i += 1
+                if i < n { args[i].clone() } else { "" }
+            }
+            if name == "--checkpoint-action" {
+                let vb: [u8] = v
+                if bytes_starts_with(vb, "exec=") {
+                    out.push((name, slice_str(v, 5, vb.len())))
+                } else if bytes_starts_with(vb, "sh=") {
+                    out.push((name, slice_str(v, 3, vb.len())))
+                }
+            } else {
+                out.push((name, move v))
+            }
+        } else {
+            let ab: [u8] = a
+            if ab.len() > 1 && ab[0] == '-' && ab[1] != '-' && (ab[1] == 'I' || ab[1] == 'F') {
+                let opt_s: str = if ab[1] == 'I' { "-I" } else { "-F" }
+                if ab.len() > 2 {
+                    out.push((opt_s, slice_str(a, 2, ab.len())))
+                } else {
+                    i += 1
+                    let v: str = if i < n { args[i].clone() } else { "" }
+                    out.push((opt_s, move v))
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn rule_tar(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
     let acc = new_acc()
+    for (opt, prog) in tar_exec_opts(args) {
+        let fw = base_cmd(first_ws_word(prog))
+        let benign: bool = (opt == "-I" || opt == "--use-compress-program") && fw.len() > 0 && is_compressor_prog(fw)
+        let clip = if prog.len() > 60 { slice_str(prog, 0, 60) } else { prog.clone() }
+        let floor_msg: str = if benign { "" } else { "tar $opt runs a command ($clip)" }
+        run_nested(mut seg, mut extras, prog, depth, mut ctx, "tar $opt: ", floor_msg)
+    }
     let f = opt_value(args, ["-f", "--file"])
     let creating: bool = has_opt_list(args, ["c", "--create", "r", "--append", "u", "--update", "A", "--catenate", "--concatenate"])
     let extracting: bool = has_opt_list(args, ["x", "--extract", "--get"])
@@ -975,10 +1227,7 @@ priv fn rule_unzip(args: [str]) -> (Verdict, Vec<str>) {
     (.NotFlagged, [])
 }
 
-priv fn rule_7z(args: [str], cmd: str) -> (Verdict, Vec<str>) {
-    if cmd == "7z" && args.len() > 0 && args[0] == "d" {
-        return (.Review, ["removes entries from an archive"])
-    }
+priv fn rule_7z(args: [str], _cmd: str) -> (Verdict, Vec<str>) {
     let acc = new_acc()
     let sub: str = if args.len() > 0 { args[0].clone() } else { "" }
     if sub == "x" || sub == "e" || sub == "a" || sub == "u" {
@@ -998,16 +1247,88 @@ priv fn rule_7z(args: [str], cmd: str) -> (Verdict, Vec<str>) {
             }
         }
     }
-    if sub == "d" && args.len() > 1 {
-        let (sv, why) = delete_path_sev(args[1], true)
-        acc_add(mut acc, sv, why)
+    if sub == "d" {
+        acc_add(mut acc, .Review, "removes entries from an archive")
     }
     acc_into_result(move acc)
 }
 
-priv fn rule_sed(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
+priv fn sed_skip_addr(b: [u8], pos: u64) -> Option<u64> {
+    let n: u64 = b.len()
+    if pos >= n { return .None }
+    if b[pos] == '$' { return .Some(pos + 1) }
+    if is_ascii_digit(b[pos]) {
+        let k: u64 = pos + 1
+        while k < n && is_ascii_digit(b[k]) { k += 1 }
+        return .Some(k)
+    }
+    if b[pos] == '/' {
+        let k: u64 = pos + 1
+        while k < n && b[k] != '\n' {
+            if b[k] == '\\' && k + 1 < n {
+                k += 2
+                continue
+            }
+            if b[k] == '/' {
+                k += 1
+                while k < n && (b[k] == 'I' || b[k] == 'M') { k += 1 }
+                return .Some(k)
+            }
+            k += 1
+        }
+    }
+    .None
+}
+
+priv fn sed_extract_e_cmds(sc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = sc
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        if i == 0 || b[i - 1] == ';' || b[i - 1] == '\n' || b[i - 1] == '{' || b[i - 1] == '}' {
+            let p: u64 = skip_ws(b, i)
+            if sed_skip_addr(b, p) is .Some(p1) {
+                p = p1
+                let p_c: u64 = skip_ws(b, p)
+                if p_c < n && b[p_c] == ',' {
+                    let p_a2: u64 = skip_ws(b, p_c + 1)
+                    if sed_skip_addr(b, p_a2) is .Some(p2) {
+                        p = p2
+                    }
+                }
+                p = skip_ws(b, p)
+            }
+            if p < n && b[p] == '!' {
+                p = skip_ws(b, p + 1)
+            }
+            if p < n && b[p] == 'e' {
+                let after: u64 = p + 1
+                if after == n || b[after] == ';' || b[after] == '\n' || b[after] == '}' {
+                    out.push("")
+                    i = after + 1
+                    continue
+                }
+                if b[after] == ' ' || b[after] == '\t' {
+                    let cs: u64 = after
+                    while cs < n && (b[cs] == ' ' || b[cs] == '\t') { cs += 1 }
+                    let ce: u64 = cs
+                    while ce < n && b[ce] != ';' && b[ce] != '\n' && b[ce] != '}' { ce += 1 }
+                    out.push(slice_str(sc, cs, ce).trim())
+                    i = ce + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn rule_sed(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
     let acc = new_acc()
     let inplace: bool = has_opt_list(args, ["i", "--in-place", "--follow-symlinks"])
+    let sandbox: bool = slice_contains_str(args, "--sandbox")
     let scripts: Vec<str> = []
     let files: Vec<str> = []
     let explicit: bool = false
@@ -1066,6 +1387,11 @@ priv fn rule_sed(args: [str], mut seg: Segment) -> (Verdict, Vec<str>) {
         }
     }
     for sc in scripts {
+        if !sandbox {
+            for ecmd in sed_extract_e_cmds(sc) {
+                run_nested(mut seg, mut extras, ecmd, depth, mut ctx, "sed e: ", "sed e command runs a shell command")
+            }
+        }
         let sb: [u8] = sc
         let sn: u64 = sb.len()
         // Scan s<delim>...<delim>...<delim><flags>
@@ -1116,27 +1442,96 @@ priv fn rule_awk(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut ex
     } else {
         let prog: str = if ops.len() > 0 { ops[0].clone() } else { "" }
         let pb: [u8] = prog
-        // \bsystem\s*\(\s*(?:"([^"]*)"|'([^']*)')
-        if find_word_cs_from(pb, "system", 0) is .Some(si) {
+        let pn: u64 = pb.len()
+        // All \bsystem\s*\( occurrences
+        let sp: u64 = 0
+        while find_word_cs_from(pb, "system", sp) is .Some(si) {
             let k: u64 = skip_ws(pb, si + 6)
-            if k < pb.len() && pb[k] == '(' {
+            if k < pn && pb[k] == '(' {
                 let k2: u64 = skip_ws(pb, k + 1)
-                if k2 < pb.len() && (pb[k2] == '"' || pb[k2] == '\'') {
+                let lit_found: bool = false
+                if k2 < pn && (pb[k2] == '"' || pb[k2] == '\'') {
                     let q: u8 = pb[k2]
                     if bytes_find_byte_from(pb, q, k2 + 1) is .Some(qend) {
-                        acc_add(mut acc, .Review, "awk program runs a shell command")
-                        let inner = slice_str(prog, k2 + 1, qend)
-                        let r = analyze(inner, depth + 1, mut ctx)
-                        absorb_into(mut seg, mut extras, move r, "awk system(): ", ctx.detailed)
+                        let k3: u64 = skip_ws(pb, qend + 1)
+                        if k3 < pn && pb[k3] == ')' {
+                            lit_found = true
+                            acc_add(mut acc, .Review, "awk program runs a shell command")
+                            let inner = slice_str(prog, k2 + 1, qend)
+                            let r = analyze(inner, depth + 1, mut ctx)
+                            absorb_into(mut seg, mut extras, move r, "awk system(): ", ctx.detailed)
+                        }
                     }
                 }
+                if !lit_found {
+                    acc_add(mut acc, .Review, "awk program runs a shell command built at runtime (system())")
+                }
+            }
+            sp = si + 6
+        }
+        // \|&?\s*"([^"]+)"
+        let pp: u64 = 0
+        while bytes_find_byte_from(pb, '|', pp) is .Some(pi) {
+            let k: u64 = pi + 1
+            if k < pn && pb[k] == '&' { k += 1 }
+            k = skip_ws(pb, k)
+            if k < pn && pb[k] == '"' {
+                if bytes_find_byte_from(pb, '"', k + 1) is .Some(qe) {
+                    if qe > k + 1 {
+                        let r = analyze(slice_str(prog, k + 1, qe), depth + 1, mut ctx)
+                        absorb_into(mut seg, mut extras, move r, "awk pipe: ", ctx.detailed)
+                    }
+                    pp = qe + 1
+                    continue
+                }
+            }
+            pp = pi + 1
+        }
+        // "([^"]+)"\s*\|\s*getline
+        let gp: u64 = 0
+        while bytes_find_byte_from(pb, '"', gp) is .Some(qs) {
+            if bytes_find_byte_from(pb, '"', qs + 1) is .Some(qe) {
+                let k: u64 = skip_ws(pb, qe + 1)
+                if k < pn && pb[k] == '|' {
+                    let k2: u64 = skip_ws(pb, k + 1)
+                    if bytes_starts_with(pb[k2..pn], "getline") && (k2 + 7 == pn || !is_word_byte(pb[k2 + 7])) {
+                        if qe > qs + 1 {
+                            let r = analyze(slice_str(prog, qs + 1, qe), depth + 1, mut ctx)
+                            absorb_into(mut seg, mut extras, move r, "awk getline: ", ctx.detailed)
+                        }
+                    }
+                }
+                gp = qe + 1
+            } else {
+                break
             }
         }
-        if bytes_contains_str(pb, "@load \"inplace") || bytes_contains_str(pb, "/bin/sh\"") || bytes_contains_str(pb, "/bin/bash\"") || bytes_contains_str(pb, "/bin/zsh\"") || (bytes_contains_str(pb, "getline") && bytes_contains_str(pb, "|")) {
+        if bytes_contains_str(pb, "/inet/") || bytes_contains_str(pb, "/inet4/") || bytes_contains_str(pb, "/inet6/") {
+            seg.info.network = true
+            seg.info.netcat = true
+            seg.info.upload = true
+            let risky_inet: bool = bytes_contains_str(pb, "|&") || has_word_cs(pb, "system") || has_word_cs(pb, "getline")
+            acc_add(mut acc, if risky_inet { .Risky } else { .Review }, "gawk /inet network socket (reverse shell pattern)")
+        }
+        let has_getline_pipe: bool = false
+        let glp: u64 = 0
+        while bytes_find_from(pb, "getline", glp) is .Some(gi) {
+            let line_end: u64 = if bytes_find_byte_from(pb, '\n', gi + 7) is .Some(nl) { nl } else { pn }
+            let tail = pb[(gi + 7)..line_end]
+            if bytes_find_byte_from(tail, '|', 0) is .Some(pi2) {
+                let k2: u64 = skip_ws(tail, pi2 + 1)
+                if k2 < tail.len() && tail[k2] == '"' {
+                    has_getline_pipe = true
+                    break
+                }
+            }
+            glp = gi + 7
+        }
+        if bytes_contains_str(pb, "@load \"inplace") || bytes_contains_str(pb, "/bin/sh\"") || bytes_contains_str(pb, "/bin/bash\"") || bytes_contains_str(pb, "/bin/zsh\"") || has_getline_pipe {
             acc_add(mut acc, .Review, "awk program pipes into a shell / writes files in place")
         } else if bytes_find_byte_from(pb, '|', 0) is .Some(pi) {
             let k: u64 = skip_ws(pb, pi + 1)
-            if k < pb.len() && pb[k] == '"' {
+            if k < pn && pb[k] == '"' {
                 if bytes_find_byte_from(pb, '"', k + 1) is .Some(qe) {
                     let cmd_in = pb[(k + 1)..qe]
                     if bytes_ends_with(cmd_in, "sh") {
@@ -1170,19 +1565,26 @@ priv fn rule_decoder(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<s
         "gunzip" | "zcat" | "bzcat" | "bunzip2" | "unxz" | "xzcat" | "unzstd" | "zstdcat" | "lz4cat" | "uudecode" | "unlz4" | "uncompress" | "lzcat" | "rev" => true,
         _ => false,
     }
+    let has_long_dec: bool = for a in args {
+        if a == "--decode" || a == "--decompress" || a == "--uncompress" || a == "-revert" || a == "--revert" {
+            break true
+        }
+    } else {
+        false
+    }
     if always_dec {
         seg.info.decoder = true
     } else if cmd == "base64" {
         let fb = flag_chars(args)
-        seg.info.decoder = flag_bits_has(fb, 'd') || flag_bits_has(fb, 'D') || slice_contains_str(args, "--decode")
+        seg.info.decoder = flag_bits_has(fb, 'd') || flag_bits_has(fb, 'D') || has_long_dec
     } else if cmd == "xxd" {
-        seg.info.decoder = has_short_flag(args, 'r')
+        seg.info.decoder = has_short_flag(args, 'r') || has_long_dec
     } else if cmd == "hexdump" {
-        seg.info.decoder = has_short_flag(args, 'R')
+        seg.info.decoder = has_short_flag(args, 'R') || has_long_dec
     } else if cmd == "basenc" {
-        seg.info.decoder = slice_contains_str(args, "--decode") || has_short_flag(args, 'd')
+        seg.info.decoder = has_short_flag(args, 'd') || has_long_dec
     } else if cmd == "gzip" || cmd == "bzip2" || cmd == "xz" || cmd == "zstd" || cmd == "lz4" || cmd == "lzop" || cmd == "lzma" || cmd == "base32" || cmd == "ascii85" || cmd == "unlzma" {
-        seg.info.decoder = has_short_flag(args, 'd')
+        seg.info.decoder = has_short_flag(args, 'd') || has_long_dec
     } else if cmd == "openssl" || cmd == "gpg" || cmd == "gpg2" || cmd == "age" || cmd == "sops" {
         for a in args {
             if a == "-d" || a == "--decrypt" || a == "-D" || a == "--decode" {

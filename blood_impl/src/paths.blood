@@ -9,7 +9,47 @@ priv fn needs_norm(p: str) -> bool {
     if is_ascii_space(b[0]) || is_ascii_space(b[n - 1]) || b[0] == '\'' || b[0] == '"' || b[n - 1] == '\'' || b[n - 1] == '"' { return true }
     if b[0] == '$' && (bytes_starts_with(b, r"$HOME") || bytes_starts_with(b, r"${HOME}")) { return true }
     if n > 1 && b[n - 1] == '/' { return true }
-    bytes_contains_str(b, "//")
+    if bytes_contains_str(b, "//") || bytes_contains_str(b, "/.") || bytes_contains_str(b, "./") { return true }
+    false
+}
+
+priv fn posix_normpath(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0 { return "" }
+    let initial_slash: bool = b[0] == '/'
+    let comps: Vec<str> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' { i += 1 }
+        let st: u64 = i
+        while i < n && b[i] != '/' { i += 1 }
+        if i > st {
+            let part_b = b[st..i]
+            if bytes_eq_str(part_b, ".") {
+                continue
+            }
+            if bytes_eq_str(part_b, "..") {
+                if comps.len() > 0 && comps[comps.len() - 1] != ".." {
+                    comps.truncate(comps.len() - 1)
+                } else if !initial_slash {
+                    comps.push("..")
+                }
+            } else {
+                comps.push(slice_str(s, st, i))
+            }
+        }
+    }
+    if comps.len() == 0 {
+        return if initial_slash { "/" } else { "." }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    if initial_slash { out.push_byte('/') }
+    for ci in 0..comps.len() {
+        if ci > 0 { out.push_byte('/') }
+        out.push_str(comps[ci])
+    }
+    out.into_str_lossy()
 }
 
 priv fn norm(p: str) -> str {
@@ -30,13 +70,14 @@ priv fn norm(p: str) -> str {
     let has_home: bool = !has_home_brace && bytes_starts_with(slice, r"$HOME")
     let has_dbl_slash: bool = bytes_contains_str(slice, "//")
     let has_trail_slash: bool = slen > 1 && slice[slen - 1] == '/'
+    let has_dot_seg: bool = bytes_contains_str(slice, "/.") || bytes_contains_str(slice, "./")
 
     // Fast path: nothing to rewrite
-    if s == 0 && e == n && !has_home_brace && !has_home && !has_dbl_slash && !has_trail_slash {
+    if s == 0 && e == n && !has_home_brace && !has_home && !has_dbl_slash && !has_trail_slash && !has_dot_seg {
         return p.clone()
     }
 
-    let out = std.bytes.Bytes.with_capacity(slen)
+    let out = std.bytes.Bytes.with_capacity(slen + 8)
     let start: u64 = 0
     if has_home_brace {
         out.push_byte('~')
@@ -58,15 +99,34 @@ priv fn norm(p: str) -> str {
             prev_slash = false
         }
     }
-    let olen: u64 = out.len()
-    if olen > 1 {
-        let k: u64 = olen
-        while k > 1 && out.byte(k - 1) == '/' {
-            k -= 1
+    let collapsed = out.into_str_lossy()
+    let cb: [u8] = collapsed
+    if cb.len() == 0 || bytes_find_byte_from(cb, '$', 0) is .Some(_) || bytes_contains_str(cb, "__SUBST__") || bytes_contains_str(cb, "__PSUBST__") {
+        let olen: u64 = cb.len()
+        if olen > 1 && cb[olen - 1] == '/' {
+            let k: u64 = olen
+            while k > 1 && cb[k - 1] == '/' { k -= 1 }
+            return slice_str(collapsed, 0, k)
         }
-        out.truncate(k)
+        return collapsed
     }
-    out.into_str_lossy()
+    if collapsed == "~" || bytes_starts_with(cb, "~/") {
+        let suffix = slice_str(collapsed, 1, cb.len())
+        let q = posix_normpath("/home/~$suffix")
+        let qb: [u8] = q
+        if q == "/home/~" { return "~" }
+        if bytes_starts_with(qb, "/home/~/") {
+            let tail = slice_str(q, 7, qb.len())
+            return "~$tail"
+        }
+        return q
+    }
+    posix_normpath(collapsed)
+}
+
+priv fn is_stdin_path(p: str) -> bool {
+    let np = norm(p)
+    np == "-" || np == "/dev/stdin" || np == "/dev/fd/0" || np == "/proc/self/fd/0"
 }
 
 priv fn is_opt_part_suffix(b: [u8], pos: u64) -> bool {
@@ -246,8 +306,9 @@ priv fn has_system_dir_prefix_norm(p: str) -> bool {
 }
 
 priv fn is_temp_norm(p: str) -> bool {
+    if p == "/tmp" || p == "/var/tmp" || p == "/dev/shm" { return true }
     let b: [u8] = p
-    bytes_starts_with(b, "/tmp") || bytes_starts_with(b, "/dev/shm/") || bytes_starts_with(b, "/var/tmp/") || bytes_starts_with(b, "/run/user/") || bytes_contains_str(b, "/tmp/")
+    bytes_starts_with(b, "/tmp/") || bytes_starts_with(b, "/dev/shm/") || bytes_starts_with(b, "/var/tmp/") || bytes_starts_with(b, "/run/user/")
 }
 
 priv fn is_temp(p: str) -> bool {
@@ -275,7 +336,7 @@ priv fn is_rc_file_norm(p: str) -> bool {
     if home_dot_tail(b) is .Some(off) {
         let tail = b[off..b.len()]
         if bytes_starts_with(tail, "config/fish/config.fish") && tail.len() == 23 { return true }
-        if bytes_starts_with(tail, "config/fish/confd/") { return true }
+        if bytes_starts_with(tail, "config/fish/conf.d/") { return true }
         let check_end: u64 = tail.len()
         if bytes_ends_with(tail, ".local") { check_end = tail.len() - 6 }
         let stem = slice_str(p, off, off + check_end)
@@ -296,12 +357,55 @@ priv fn is_rc_file_norm(p: str) -> bool {
     false
 }
 
+priv fn is_claude_settings_norm(p: str) -> bool {
+    let b: [u8] = p
+    if bytes_ends_with(b, ".claude/settings.json") {
+        let idx = b.len() - 21
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".claude/settings.local.json") {
+        let idx = b.len() - 27
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if has_path_component(b, ".claude/hooks") { return true }
+    if bytes_find_str(b, ".claude/hooks/") is .Some(idx) {
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    false
+}
+
 priv fn is_persist_norm(p: str) -> bool {
     let b: [u8] = p
     if bytes_starts_with(b, "/proc/") || bytes_starts_with(b, "/sys/") || bytes_starts_with(b, "/var/spool/cron") {
         return true
     }
-    if bytes_contains_str(b, "autostart/") || bytes_contains_str(b, "/.config/systemd/") || bytes_ends_with(b, "/.ssh/authorized_keys") || bytes_ends_with(b, "/.ssh/rc") {
+    if bytes_contains_str(b, "autostart/") || bytes_ends_with(b, "autostart") || bytes_contains_str(b, "/.config/systemd/") || bytes_ends_with(b, "/.ssh/authorized_keys") || bytes_ends_with(b, "/.ssh/rc") {
+        return true
+    }
+    if has_path_component(b, ".git/hooks") || bytes_contains_str(b, "/.git/hooks/") || bytes_starts_with(b, ".git/hooks/") {
+        return true
+    }
+    if bytes_ends_with(b, ".ssh/config") {
+        let idx = b.len() - 11
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".ssh/environment") {
+        let idx = b.len() - 16
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_contains_str(b, ".config/environment.d/") || bytes_ends_with(b, ".config/environment.d") {
+        return true
+    }
+    if bytes_contains_str(b, "/Library/LaunchAgents/") || bytes_ends_with(b, "/Library/LaunchAgents") || bytes_contains_str(b, "/Library/LaunchDaemons/") || bytes_ends_with(b, "/Library/LaunchDaemons") {
+        return true
+    }
+    if bytes_find_str(b, "site-packages/") is .Some(sp) {
+        let tail = b[(sp + 14)..b.len()]
+        if bytes_ends_with(tail, ".pth") && bytes_find_byte_from(tail, '/', 0) is .None {
+            return true
+        }
+    }
+    if bytes_ends_with(b, "sitecustomize.py") || bytes_ends_with(b, "usercustomize.py") {
         return true
     }
     if bytes_starts_with(b, "/etc/") {
@@ -365,10 +469,20 @@ priv fn ends_with_dot_env(b: [u8]) -> bool {
     false
 }
 
+priv fn is_tfstate_path(b: [u8]) -> bool {
+    // (?:^|/)\.?terraform\.tfstate(?:\.backup)?$
+    let n: u64 = b.len()
+    let last_slash = bytes_rfind_byte(b, '/')
+    let st: u64 = if last_slash is .Some(i) { i + 1 } else { 0 }
+    let base_b = b[st..n]
+    bytes_eq_str(base_b, "terraform.tfstate") || bytes_eq_str(base_b, ".terraform.tfstate") || bytes_eq_str(base_b, "terraform.tfstate.backup") || bytes_eq_str(base_b, ".terraform.tfstate.backup")
+}
+
 priv fn is_cred_write_norm(p: str) -> bool {
     let b: [u8] = p
     if ends_with_dot_env(b) { return true }
     if has_ssh_key_in_path(b) { return true }
+    if is_tfstate_path(b) { return true }
 
     let ends: [str; 33] = [
         ".aws/credentials", ".docker/config.json", ".docker/key.json", ".kube/config", ".git-credentials",
@@ -515,10 +629,15 @@ priv fn is_sensitive_norm(p: str) -> bool {
             while k < pr.len() && is_ascii_digit(pr[k]) { k += 1 }
             if k > 0 && bytes_starts_with(pr[k..pr.len()], "/environ") { return true }
         }
+        // ^/(?:var/)?run/secrets/
+        if bytes_starts_with(b, "/run/secrets/") || bytes_starts_with(b, "/var/run/secrets/") {
+            return true
+        }
     }
 
     // 3. .ssh, substring & suffix patterns (all contain '.')
     if has_dot {
+        if is_tfstate_path(b) { return true }
         if bytes_ends_with(b, ".ssh") || bytes_ends_with(b, ".ssh/") || (has_slash && (has_ssh_key_in_path(b) || bytes_contains_str(b, ".ssh/authorized_keys") || bytes_contains_str(b, ".ssh/known_hosts"))) {
             return true
         }
@@ -559,6 +678,116 @@ priv fn is_stream_target(p: str) -> bool {
     bytes_starts_with(b, "/dev/fd/") || bytes_starts_with(b, "/dev/stdin") || bytes_starts_with(b, "/dev/stdout") || bytes_starts_with(b, "/dev/stderr")
 }
 
+priv fn has_glob_char(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '*' || c == '?' || c == '[' { return true }
+    }
+    false
+}
+
+priv fn fnmatch_at(pat: [u8], pi: u64, text: [u8], ti: u64) -> bool {
+    let pn: u64 = pat.len()
+    let tn: u64 = text.len()
+    let p: u64 = pi
+    let t: u64 = ti
+    while p < pn {
+        let pc: u8 = pat[p]
+        if pc == '*' {
+            while p < pn && pat[p] == '*' { p += 1 }
+            if p == pn { return true }
+            for k in t..=tn {
+                if fnmatch_at(pat, p, text, k) { return true }
+            }
+            return false
+        }
+        if t >= tn { return false }
+        if pc == '?' {
+            p += 1
+            t += 1
+            continue
+        }
+        if pc == '[' {
+            let j: u64 = p + 1
+            let neg: bool = false
+            if j < pn && (pat[j] == '!' || pat[j] == '^') {
+                neg = true
+                j += 1
+            }
+            let first: bool = true
+            let matched: bool = false
+            let closed: bool = false
+            let tc: u8 = text[t]
+            while j < pn {
+                if pat[j] == ']' && !first {
+                    closed = true
+                    j += 1
+                    break
+                }
+                first = false
+                if j + 2 < pn && pat[j + 1] == '-' && pat[j + 2] != ']' {
+                    if tc >= pat[j] && tc <= pat[j + 2] { matched = true }
+                    j += 3
+                } else {
+                    if tc == pat[j] { matched = true }
+                    j += 1
+                }
+            }
+            if !closed {
+                if tc != '[' { return false }
+                p += 1
+                t += 1
+                continue
+            }
+            if matched == neg { return false }
+            p = j
+            t += 1
+            continue
+        }
+        if pc != text[t] { return false }
+        p += 1
+        t += 1
+    }
+    t == tn
+}
+
+priv fn glob_hit(p: str) -> Option<str> {
+    let pb: [u8] = p
+    if !has_glob_char(pb) { return .None }
+    let targets: [str; 37] = [
+        "/", "/bin", "/boot", "/dev", "/etc", "/etc/fstab", "/etc/group", "/etc/gshadow", "/etc/hosts",
+        "/etc/passwd", "/etc/shadow", "/etc/sudoers", "/home", "/lib", "/lib32", "/lib64", "/libx32",
+        "/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/snap", "/srv", "/sys",
+        "/usr", "/usr/bin", "/usr/lib", "/usr/local", "/usr/sbin", "/usr/share", "/var", "/var/lib",
+        "/var/log", "~"
+    ]
+    for tgt in targets {
+        let tb: [u8] = tgt
+        if fnmatch_at(pb, 0, tb, 0) {
+            return .Some(tgt.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_parent_chain(p: str) -> bool {
+    // ^\.\.(?:/\.\.)*$
+    let b: [u8] = p
+    let n: u64 = b.len()
+    if n < 2 { return false }
+    let i: u64 = 0
+    while i < n {
+        if i + 2 > n || b[i] != '.' || b[i + 1] != '.' { return false }
+        i += 2
+        if i < n {
+            if b[i] != '/' { return false }
+            i += 1
+            if i == n { return false }
+        }
+    }
+    true
+}
+
 priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     let p = norm(raw_p)
     let b: [u8] = p
@@ -583,11 +812,13 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     match p {
         "/" | "/*" | "*/" | "/." | "//" => return (.Risky, "deletes the filesystem root"),
         "~" | "~/" | "~/*" | "~/*/" => return (.Risky, "deletes the home directory"),
-        ".." | "../" | "../.." | "../../" => return (.Risky, "deletes the parent directory"),
         "." | "./" | "*" | "./*" | "./**" | "**" => {
             return if recursive { (.Review, "recursive delete of the current directory or a wildcard") } else { (.NotFlagged, "") }
         },
         _ => (),
+    }
+    if is_parent_chain(p) {
+        return (.Risky, "deletes the parent directory")
     }
     // ~[^/]+ or ~*/...
     if b[0] == '~' && b.len() > 1 {
@@ -600,7 +831,7 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
         }
     }
     if bytes_starts_with(b, "/proc") || bytes_starts_with(b, "/sys") || bytes_starts_with(b, "/dev") || bytes_starts_with(b, "/run") {
-        if bytes_starts_with(b, "/dev/shm") || bytes_starts_with(b, "/dev/stdin") || bytes_starts_with(b, "/dev/stdout") || bytes_starts_with(b, "/dev/stderr") || bytes_starts_with(b, "/dev/null") {
+        if bytes_starts_with(b, "/dev/shm") || bytes_starts_with(b, "/dev/stdin") || bytes_starts_with(b, "/dev/stdout") || bytes_starts_with(b, "/dev/stderr") || bytes_starts_with(b, "/dev/null") || bytes_starts_with(b, "/run/user/") {
             return (.NotFlagged, "")
         }
         return (.Risky, "deletes kernel/device files ($p)")
@@ -614,6 +845,9 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     if bytes_starts_with(b, "/usr/") || bytes_starts_with(b, "/bin/") || bytes_starts_with(b, "/sbin/") || bytes_starts_with(b, "/lib") || bytes_starts_with(b, "/boot/") {
         return (.Risky, "deletes system path $p")
     }
+    if glob_hit(p) is .Some(hit) {
+        return (.Risky, "glob $p matches system path $hit")
+    }
     // ^/home/[^/]+(/.*)?$
     if bytes_starts_with(b, "/home/") && b.len() > 6 && b[6] != '/' {
         let next_slash = bytes_find_byte_from(b, '/', 6)
@@ -621,7 +855,6 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
             return (.Risky, "deletes a user's home directory ($p)")
         }
         if next_slash is .Some(sidx) {
-            // count '/' in rest = b[sidx..b.len()]
             let cnt: u64 = 0
             for i in sidx..b.len() {
                 if b[i] == '/' { cnt += 1 }
@@ -638,7 +871,7 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     if bytes_starts_with(b, "/var/lib") {
         return (.Risky, "deletes application/system state under $p")
     }
-    if bytes_starts_with(b, "/var/") || bytes_starts_with(b, "/opt/") || bytes_starts_with(b, "/srv/") || bytes_starts_with(b, "/root/") || bytes_starts_with(b, "/snap/") {
+    if bytes_starts_with(b, "/var/") || bytes_starts_with(b, "/opt/") || bytes_starts_with(b, "/srv/") || bytes_starts_with(b, "/root/") || bytes_starts_with(b, "/snap/") || bytes_starts_with(b, "/mnt/") || bytes_starts_with(b, "/media/") {
         return (.Review, "deletes under $p")
     }
     if is_temp_norm(p) {
@@ -647,14 +880,38 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     if bytes_starts_with(b, "~/.") {
         return (.Review, "deletes user configuration/credentials/history ($p)")
     }
+    // ^~/[^/]+$
+    if recursive && bytes_starts_with(b, "~/") && b.len() > 2 && bytes_find_byte_from(b, '/', 2) is .None {
+        return (.Review, "deletes a top-level folder of the home directory ($p)")
+    }
     if is_sensitive_norm(p) {
         return (.Review, "deletes sensitive file $p")
+    }
+    if p == ".git" || bytes_ends_with(b, "/.git") {
+        return (.Review, "deletes a git repository's history ($p)")
+    }
+    if b[0] == '/' && bytes_find_byte_from(b, '$', 0) is .None {
+        let second_slash = bytes_find_byte_from(b, '/', 1)
+        let top_end: u64 = if second_slash is .Some(si) { si } else { b.len() }
+        if has_glob_char(b[1..top_end]) {
+            return (.Review, "glob in a top-level path ($p)")
+        }
+        let sc: u64 = 0
+        for i in 0..b.len() { if b[i] == '/' { sc += 1 } }
+        if sc == 1 {
+            return (if recursive { Verdict.Risky } else { Verdict.Review }, "deletes top-level directory $p")
+        }
+        if sc == 2 && recursive {
+            return (.Review, "deletes $p directly under a top-level directory")
+        }
+    }
+    if recursive && bytes_find_byte_from(b, '$', 0) is .Some(_) {
+        return (.Review, "recursive delete of a path with an unresolved variable ($p)")
     }
     (.NotFlagged, "")
 }
 
-priv fn write_target_sev(raw_p: str) -> (Verdict, str) {
-    let p = norm(raw_p)
+priv fn write_target_sev_norm(p: str) -> (Verdict, str) {
     let b: [u8] = p
     if p.len() == 0 || p == "?" || p == "-" || p == "/dev/stdout" || p == "/dev/stderr" || p == "/dev/null" {
         return (.NotFlagged, "")
@@ -680,6 +937,12 @@ priv fn write_target_sev(raw_p: str) -> (Verdict, str) {
     if bytes_ends_with(b, "/.ssh/authorized_keys") || p == "~/.ssh/authorized_keys" {
         return (.Risky, "adds/removes SSH authorized keys (persistent access)")
     }
+    if p == "/proc/sysrq-trigger" {
+        return (.Risky, "writes to /proc/sysrq-trigger (instant reboot/crash)")
+    }
+    if is_claude_settings_norm(p) {
+        return (.Risky, "modifies Claude Code settings/permissions ($p); can disable this guard")
+    }
     if is_rc_file_norm(p) || is_persist_norm(p) {
         return (.Review, "modifies startup/persistence file $p")
     }
@@ -696,6 +959,18 @@ priv fn write_target_sev(raw_p: str) -> (Verdict, str) {
         return (.Review, "writes sensitive file $p")
     }
     (.NotFlagged, "")
+}
+
+priv fn write_target_sev(raw_p: str) -> (Verdict, str) {
+    let p = norm(raw_p)
+    if p.len() == 0 || p == "?" || p == "-" || p == "/dev/stdout" || p == "/dev/stderr" || p == "/dev/null" {
+        return (.NotFlagged, "")
+    }
+    if glob_hit(p) is .Some(hit) {
+        let (s, why) = write_target_sev_norm(hit)
+        return (s, if why.len() > 0 { "$why (glob $p)" } else { "" })
+    }
+    write_target_sev_norm(p)
 }
 
 priv fn dest_dir_sev(raw_p: str) -> (Verdict, str) {

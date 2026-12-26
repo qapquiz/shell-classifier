@@ -123,6 +123,21 @@ priv fn find_sql_risky(text: str) -> Option<str> {
     if find_word_seq_ci(b, ["rename", "user"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
     if find_word_seq_ci(b, ["exec", "xp_cmdshell"]) is .Some((s, e)) { return .Some(slice_str(text, s, e)) }
 
+    // \bCOPY\b[^;]*?\b(?:TO|FROM)\s+PROGRAM\b
+    let cpos: u64 = 0
+    while find_word_ci_from(b, "copy", cpos) is .Some(cidx) {
+        let semi = bytes_find_byte_from(b, ';', cidx + 4)
+        let seg_end: u64 = if semi is .Some(si) { si } else { n }
+        let slice = b[(cidx + 4)..seg_end]
+        if find_word_seq_ci(slice, ["to", "program"]) is .Some((_, e2)) {
+            return .Some(slice_str(text, cidx, cidx + 4 + e2))
+        }
+        if find_word_seq_ci(slice, ["from", "program"]) is .Some((_, e2)) {
+            return .Some(slice_str(text, cidx, cidx + 4 + e2))
+        }
+        cpos = cidx + 4
+    }
+
     // Mongo / JS / ORM patterns
     if bytes_find_ci_from(b, "dropdatabase", 0) is .Some(idx) {
         let k: u64 = skip_ws(b, idx + 12)
@@ -277,6 +292,53 @@ priv fn sql_severity(text: str) -> (Verdict, str) {
         return (.Review, "schema/permission-changing SQL")
     }
     (.NotFlagged, "")
+}
+
+// Shell commands run by database-client escapes: psql/mysql \!, sqlite .shell/.system, mysql system.
+priv fn sql_shell_escapes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let line_start: u64 = 0
+    while line_start <= n {
+        let line_end: u64 = if bytes_find_byte_from(b, '\n', line_start) is .Some(nl) { nl } else { n }
+        let lb = b[line_start..line_end]
+        let ln: u64 = lb.len()
+        // 1. Line-leading .shell / .system / system
+        let st: u64 = 0
+        while st < ln && (lb[st] == ' ' || lb[st] == '\t') { st += 1 }
+        let rem = lb[st..ln]
+        let matched_line: bool = false
+        if bytes_starts_with_ci(rem, ".shell") && rem.len() > 6 && (rem[6] == ' ' || rem[6] == '\t') {
+            let cs = skip_ws(rem, 6)
+            out.push(slice_str(text, line_start + st + cs, line_end))
+            matched_line = true
+        } else if bytes_starts_with_ci(rem, ".system") && rem.len() > 7 && (rem[7] == ' ' || rem[7] == '\t') {
+            let cs = skip_ws(rem, 7)
+            out.push(slice_str(text, line_start + st + cs, line_end))
+            matched_line = true
+        } else if bytes_starts_with_ci(rem, "system") && rem.len() > 6 && (rem[6] == ' ' || rem[6] == '\t') {
+            let cs = skip_ws(rem, 6)
+            out.push(slice_str(text, line_start + st + cs, line_end))
+            matched_line = true
+        }
+        // 2. (?:^|[\s;])\!\s*([^\n]*)
+        if !matched_line {
+            let p: u64 = 0
+            while bytes_find_from(lb, "\\!", p) is .Some(idx) {
+                let left_ok: bool = idx == 0 || is_ascii_space(lb[idx - 1]) || lb[idx - 1] == ';'
+                if left_ok {
+                    let cs = skip_ws(lb, idx + 2)
+                    out.push(slice_str(text, line_start + cs, line_end))
+                    break
+                }
+                p = idx + 2
+            }
+        }
+        if line_end == n { break }
+        line_start = line_end + 1
+    }
+    out
 }
 
 // ==================================================== inline code scanner

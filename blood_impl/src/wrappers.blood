@@ -29,6 +29,11 @@ pub enum WrapKind {
     Archskip
     Subrun
     Secretwrap
+    Capsh
+    Faketime
+    Direnv
+    Entr
+    Nix
     Plain
 }
 
@@ -42,7 +47,7 @@ pub struct WrapperSpec {
 priv fn has_wrapper(cmd: str) -> bool {
     if is_shell(cmd) { return true }
     match cmd {
-        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "chroot" | "systemd-nspawn" | "su" | "runuser" | "sg" | "newgrp" | "machinectl" | "sshpass" | "ssh" | "ansible" | "eval" | "env" | "nohup" | "setsid" | "time" | "nice" | "ionice" | "taskset" | "chrt" | "flock" | "script" | "stdbuf" | "timeout" | "watch" | "strace" | "ltrace" | "valgrind" | "perf" | "unbuffer" | "command" | "builtin" | "exec" | "arch" | "setarch" | "linux32" | "linux64" | "proot" | "bwrap" | "firejail" | "parallel" | "xargs" | "busybox" | "toybox" | "systemd-run" | "doppler" | "infisical" | "op" | "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit" | "Rscript" | "tclsh" | "wish" | "expect" | "powershell" | "pwsh" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "npx" | "bunx" | "uvx" | "pnpx" | "envconsul" | "chamber" | "aws-vault" | "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" | "conda" | "mamba" | "micromamba" | "mise" | "asdf" => true,
+        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "chroot" | "systemd-nspawn" | "su" | "runuser" | "sg" | "newgrp" | "machinectl" | "sshpass" | "ssh" | "ansible" | "eval" | "env" | "nohup" | "setsid" | "time" | "nice" | "ionice" | "taskset" | "chrt" | "flock" | "script" | "stdbuf" | "timeout" | "watch" | "strace" | "ltrace" | "valgrind" | "perf" | "unbuffer" | "command" | "builtin" | "exec" | "arch" | "setarch" | "linux32" | "linux64" | "proot" | "bwrap" | "firejail" | "parallel" | "xargs" | "busybox" | "toybox" | "systemd-run" | "doppler" | "infisical" | "op" | "python" | "python3" | "python2" | "pypy" | "pypy3" | "perl" | "ruby" | "node" | "nodejs" | "bun" | "php" | "lua" | "luajit" | "Rscript" | "tclsh" | "wish" | "expect" | "powershell" | "pwsh" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "npx" | "bunx" | "uvx" | "pnpx" | "envconsul" | "chamber" | "aws-vault" | "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" | "conda" | "mamba" | "micromamba" | "mise" | "asdf" | "fakeroot" | "gosu" | "su-exec" | "setpriv" | "capsh" | "xvfb-run" | "dbus-run-session" | "dbus-launch" | "systemd-inhibit" | "caffeinate" | "prlimit" | "numactl" | "chronic" | "catchsegv" | "fakechroot" | "sem" | "cgexec" | "faketime" | "direnv" | "nsjail" | "entr" | "nix-shell" | "nix" => true,
         _ => false,
     }
 }
@@ -52,8 +57,8 @@ priv fn lookup_wrapper(cmd: str) -> Option<WrapperSpec> {
         return .Some(WrapperSpec { kind: .Shell })
     }
     match cmd {
-        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "systemd-nspawn" => .Some(WrapperSpec { kind: .Sudo, floor: .Review }),
-        "chroot" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, skip_pos: 1 }),
+        "sudo" | "sudoedit" | "doas" | "pkexec" | "run0" | "nsenter" | "unshare" | "systemd-nspawn" | "setpriv" => .Some(WrapperSpec { kind: .Sudo, floor: .Review }),
+        "chroot" | "gosu" | "su-exec" => .Some(WrapperSpec { kind: .Sudo, floor: .Review, skip_pos: 1 }),
         "su" | "newgrp" => .Some(WrapperSpec { kind: .Su, floor: .Review }),
         "runuser" => .Some(WrapperSpec { kind: .Runuser, floor: .Review }),
         "sg" => .Some(WrapperSpec { kind: .Sg, floor: .Review }),
@@ -63,13 +68,18 @@ priv fn lookup_wrapper(cmd: str) -> Option<WrapperSpec> {
         "ansible" => .Some(WrapperSpec { kind: .Ansible, floor: .Review }),
         "eval" => .Some(WrapperSpec { kind: .Eval }),
         "env" => .Some(WrapperSpec { kind: .Env }),
-        "nohup" | "setsid" | "command" | "builtin" | "busybox" | "toybox" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "time" | "nice" | "stdbuf" | "valgrind" | "unbuffer" | "exec" | "bwrap" | "firejail" | "systemd-run" => .Some(WrapperSpec { kind: .Plain }),
-        "ionice" | "taskset" | "strace" | "ltrace" => .Some(WrapperSpec { kind: .PidOrPlain }),
+        "nohup" | "setsid" | "command" | "builtin" | "busybox" | "toybox" | "proxychains" | "proxychains4" | "torsocks" | "tsocks" | "autossh" | "time" | "nice" | "stdbuf" | "valgrind" | "unbuffer" | "exec" | "bwrap" | "firejail" | "systemd-run" | "fakeroot" | "xvfb-run" | "dbus-run-session" | "dbus-launch" | "systemd-inhibit" | "caffeinate" | "numactl" | "chronic" | "catchsegv" | "fakechroot" | "sem" | "cgexec" => .Some(WrapperSpec { kind: .Plain }),
+        "ionice" | "taskset" | "strace" | "ltrace" | "prlimit" => .Some(WrapperSpec { kind: .PidOrPlain }),
         "chrt" => .Some(WrapperSpec { kind: .Chrt }),
         "flock" | "script" => .Some(WrapperSpec { kind: .Flock }),
         "timeout" => .Some(WrapperSpec { kind: .Timeout }),
         "watch" => .Some(WrapperSpec { kind: .Watch }),
-        "perf" => .Some(WrapperSpec { kind: .Perf }),
+        "perf" | "nsjail" => .Some(WrapperSpec { kind: .Perf }),
+        "capsh" => .Some(WrapperSpec { kind: .Capsh }),
+        "faketime" => .Some(WrapperSpec { kind: .Faketime }),
+        "direnv" => .Some(WrapperSpec { kind: .Direnv }),
+        "entr" => .Some(WrapperSpec { kind: .Entr }),
+        "nix-shell" | "nix" => .Some(WrapperSpec { kind: .Nix }),
         "arch" => .Some(WrapperSpec { kind: .Archskip }),
         "setarch" | "linux32" | "linux64" => .Some(WrapperSpec { kind: .Plain, skip_pos: 1 }),
         "proot" => .Some(WrapperSpec { kind: .Proot }),
@@ -107,6 +117,9 @@ priv fn wrapper_reason(cmd: str) -> str {
         "envconsul" => "injects secrets into the command's environment (envconsul)",
         "chamber" => "injects secrets into the command's environment (chamber exec)",
         "aws-vault" => "injects AWS credentials into the command's environment (aws-vault exec)",
+        "gosu" => "runs as another user (gosu)",
+        "su-exec" => "runs as another user (su-exec)",
+        "setpriv" => "changes process privileges (setpriv)",
         _ => "",
     }
 }
@@ -157,12 +170,27 @@ priv fn is_wrapper_long_opt(cmd: str, opt: str) -> bool {
         "infisical" => match opt { "--token" | "--domain" | "--env" | "--projectId" | "--project-id" | "--path" | "--secret-overrides" | "--unset" | "--export" | "--format" | "--silent" | "--plain" | "--verbose" | "--site" | "--chart" | "--gateway" | "--auto" | "--strict" | "--case" | "--single-line" | "--include-keys" | "--natural" | "--read-from-file" | "--log-level" | "--user-agent" | "--quiet" => true, _ => false },
         "op" => match opt { "--account" | "--cache" | "--session" | "--vault" | "--format" | "--raw" | "--expires-in" | "--formatted" | "--fields" | "--label" | "--verify" | "--quiet" | "--version" | "--encoding" | "--iso-timestamp" | "--include-archive" | "--multipart" | "--output" => true, _ => false },
         "npx" | "bunx" | "uvx" | "pnpx" => match opt { "--package" | "--call" | "--quiet" | "--yes" | "--no-install" | "--shell-mode" | "--node-options" | "--python" | "--from" | "--with" | "--index-url" | "--extra-index-url" | "--refresh" | "--cache-dir" | "--no-cache" | "--isolated" | "--no-project" | "--directory" | "--project" | "--all-extras" | "--no-all-extras" | "--extra" | "--no-extra" | "--dev" | "--no-dev" | "--index-strategy" | "--keyring-provider" | "--allow-insecure-host" | "--no-progress" | "--verbose" | "--offline" | "--no-config" | "--no-env-file" | "--env-file" | "--python-platform" | "--python-version" | "--break-system-packages" => true, _ => false },
-        "chamber" => match opt { "--backend" | "--region" | "--service" | "--num-retries" | "--quiet" | "--debug" => true, _ => false },
-        "aws-vault" => match opt { "--backend" | "--debug" | "--prompt" | "--mfa-token" | "--mfa-serial" | "--session-ttl" | "--assume-role-ttl" | "--no-session" | "--region" | "--json" | "--version" | "--help" | "--profiles-dir" | "--cache-dir" | "--cache-session" | "--cache-server" | "--cache" | "--driver" => true, _ => false },
-        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => match opt { "--directory" | "--project" | "--python" | "--quiet" | "--verbose" | "--no-interaction" | "--cache-dir" | "--index-url" | "--extra-index-url" | "--keyring-provider" | "--lock" | "--no-lock" | "--env-file" | "--profile" | "--file" | "--config" | "--plugin" | "--all-groups" | "--group" | "--dev" | "--prod" | "--only" | "--with" | "--without" | "--active" | "--no-editable" | "--editable" | "--frozen" | "--no-cache" | "--color" | "--no-color" | "--progress" | "--no-progress" | "--output" | "--format" | "--json" | "--pretty" | "--top" | "--sort" | "--reverse" | "--long" | "--l" | "--short" | "--why" | "--tree" | "--invert" | "--depth" | "--all" | "--deprecated" | "--pre" | "--prerelease" | "--outdated" | "--latest" | "--upgrade" | "--dry-run" | "--diff" | "--strict" | "--no-strict" | "--show" | "--full" | "--local" | "--global" | "--system" | "--site" | "--types" => true, _ => false },
-        "conda" | "mamba" | "micromamba" => match opt { "--name" | "--prefix" | "--channel" | "--env" | "--root" | "--file" | "--platform" => true, _ => false },
-        "mise" => match opt { "--cd" | "--profile" | "--file" | "--tool" | "--json" | "--raw" | "--global" | "--local" => true, _ => false },
+        "chamber" => match opt { "--backend" | "--region" | "--retries" | "--min-throttle-delay" | "--kms-key-alias" | "--tag" => true, _ => false },
+        "aws-vault" => match opt { "--backend" | "--prompt" | "--keychain" | "--pass-dir" | "--pass-cmd" | "--pass-prefix" | "--file-dir" | "--secret-service-collection" | "--kwallet-folder" | "--region" | "--mfa-token" | "--duration" => true, _ => false },
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => match opt { "--with" | "--with-editable" | "--with-requirements" | "--python" | "--package" | "--extra" | "--group" | "--only-group" | "--no-group" | "--env-file" | "--index" | "--default-index" | "--index-url" | "--extra-index-url" | "--find-links" | "--directory" | "--project" | "--cache-dir" | "--config-file" | "--color" | "--index-strategy" | "--keyring-provider" | "--resolution" | "--prerelease" | "--exclude-newer" | "--link-mode" | "--python-platform" | "--refresh-package" | "--reinstall-package" | "--upgrade-package" | "--no-binary-package" | "--no-build-package" | "--allow-insecure-host" | "--env" | "--pyproject" | "--python-version" => true, _ => false },
+        "conda" | "mamba" | "micromamba" => match opt { "--name" | "--prefix" | "--cwd" | "--channel" | "--env" | "--root" | "--file" | "--platform" => true, _ => false },
+        "mise" => match opt { "--cd" | "--env" | "--profile" | "--tool" | "--jobs" | "--output" => true, _ => false },
         "asdf" => opt == "--plugin",
+        "python" | "python3" | "python2" | "pypy" | "pypy3" => opt == "--check-hash-based-pycs" || opt == "--warn",
+        "ruby" => match opt { "--require" | "--include" | "--encoding" | "--external-encoding" | "--internal-encoding" | "--enable" | "--disable" | "--dump" => true, _ => false },
+        "node" | "nodejs" => match opt { "--require" | "--conditions" | "--import" | "--experimental-loader" | "--loader" | "--snapshot-blob" | "--input-type" | "--env-file" | "--title" | "--report-directory" | "--report-filename" | "--diagnostic-dir" | "--redirect-warnings" | "--tls-keylog" | "--openssl-config" | "--localstorage-file" | "--experimental-default-type" | "--heapsnapshot-signal" | "--watch-path" | "--test-reporter" | "--test-reporter-destination" | "--test-name-pattern" => true, _ => false },
+        "bun" => match opt { "--env-file" | "--cwd" | "--config" | "--preload" | "--require" | "--define" | "--loader" | "--tsconfig-override" | "--conditions" | "--main-fields" | "--extension-order" | "--jsx-factory" | "--jsx-fragment" | "--jsx-import-source" | "--port" => true, _ => false },
+        "php" => opt == "--define" || opt == "--php-ini" || opt == "--zend-extension",
+        "fakeroot" => opt == "--lib" || opt == "--faked",
+        "setpriv" => match opt { "--reuid" | "--regid" | "--ruid" | "--euid" | "--rgid" | "--egid" | "--groups" | "--inh-caps" | "--ambient-caps" | "--bounding-set" | "--securebits" | "--pdeathsig" | "--selinux-label" | "--apparmor-profile" | "--landlock-access" | "--landlock-rule" => true, _ => false },
+        "xvfb-run" => match opt { "--error-file" | "--auth-file" | "--server-num" | "--xauth-protocol" | "--server-args" | "--wait" => true, _ => false },
+        "dbus-run-session" => opt == "--config-file" || opt == "--dbus-daemon",
+        "dbus-launch" => opt == "--config-file" || opt == "--autolaunch",
+        "systemd-inhibit" => match opt { "--what" | "--who" | "--why" | "--mode" => true, _ => false },
+        "prlimit" => opt == "--pid" || opt == "--output",
+        "numactl" => match opt { "--cpunodebind" | "--membind" | "--preferred" | "--interleave" | "--physcpubind" | "--weighted-interleave" => true, _ => false },
+        "sem" => opt == "--jobs" || opt == "--id",
+        "nix" => match opt { "--option" | "--extra-experimental-features" | "--log-format" | "--store" | "--profile" | "--override-input" | "--inputs-from" | "--arg" | "--argstr" => true, _ => false },
         _ => false,
     }
 }
@@ -210,22 +238,28 @@ priv fn is_wrapper_short_opt(cmd: str, ch: u8) -> bool {
         "infisical" => ch == 't' || ch == 'd' || ch == 'e' || ch == 'p' || ch == 'f',
         "op" => ch == 'f' || ch == 'F' || ch == 'l' || ch == 'q' || ch == 'E' || ch == 'o',
         "python" | "python3" | "python2" | "pypy" | "pypy3" => ch == 'W' || ch == 'X',
-        "perl" => match ch { 'I' | 'M' | 'm' | 'C' | 'D' | 'E' | '0' | 'i' | 'l' | 'a' | 'F' | 's' | 'S' | 'u' | 'U' | 'T' | 't' | 'd' | 'w' | 'W' | 'X' | 'c' | 'n' | 'p' | 'v' => true, _ => false },
-        "ruby" => match ch { 'I' | 'r' | 'C' | 'F' | 'K' | 'E' | 'i' | 'n' | 'p' | 'a' | 'l' | 's' | 'x' | 'y' | '0' | 'c' | 'w' | 'W' | 'd' | 'T' | 'U' | 'v' => true, _ => false },
-        "node" | "nodejs" => ch == 'r',
-        "bun" => ch == 'e' || ch == 'c' || ch == 'p',
-        "php" => ch == 'c' || ch == 'd' || ch == 'z' || ch == 't' || ch == 'f',
-        "lua" | "luajit" => ch == 'E' || ch == 'l' || ch == 'i' || ch == 'v' || ch == 'w' || ch == 'e',
-        "Rscript" => ch == 'e',
-        "expect" => ch == 'f' || ch == 'd' || ch == 'D' || ch == 'i' || ch == 'n' || ch == 'N' || ch == 'q' || ch == 'v' || ch == 'b' || ch == 'h',
-        "powershell" | "pwsh" => ch == 'o' || ch == 'v' || ch == 'w' || ch == 'c' || ch == 'f' || ch == 'e',
+        "perl" => ch == 'I',
+        "ruby" => ch == 'I' || ch == 'r' || ch == 'C' || ch == 'E',
+        "node" | "nodejs" => ch == 'r' || ch == 'C',
+        "bun" => ch == 'c' || ch == 'r' || ch == 'd' || ch == 'l',
+        "php" => ch == 'c' || ch == 'd' || ch == 'z' || ch == 't',
+        "lua" | "luajit" => ch == 'l',
+        "expect" => ch == 'D',
         "npx" | "bunx" | "uvx" | "pnpx" => ch == 'p' || ch == 'c' || ch == 'q' || ch == 'y' || ch == 's' || ch == 'i' || ch == 'C' || ch == 'v',
-        "chamber" => ch == 'b' || ch == 's' || ch == 'q' || ch == 'c',
-        "aws-vault" => match ch { 'b' | 'd' | 'p' | 'm' | 'M' | 'r' | 'j' | 'v' | 'h' => true, _ => false },
-        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => match ch { 'C' | 'p' | 'v' | 'n' | 'i' | 'e' | 'f' | 'G' | 'D' | 'q' | 'o' => true, _ => false },
+        "chamber" => ch == 'b' || ch == 'r',
+        "aws-vault" => ch == 't' || ch == 'd',
+        "poetry" | "uv" | "pdm" | "hatch" | "rye" | "pipenv" => ch == 'p' || ch == 'i' || ch == 'f' || ch == 'C' || ch == 'P' || ch == 'e' || ch == 'G',
         "conda" | "mamba" | "micromamba" => ch == 'n' || ch == 'p' || ch == 'c',
-        "mise" => ch == 'C' || ch == 'p' || ch == 'f' || ch == 't',
+        "mise" => ch == 'C' || ch == 'E' || ch == 'p' || ch == 't' || ch == 'j' || ch == 'o',
         "asdf" => ch == 'p',
+        "fakeroot" => ch == 'l' || ch == 's' || ch == 'i' || ch == 'b',
+        "xvfb-run" => ch == 'e' || ch == 'f' || ch == 'n' || ch == 'p' || ch == 's' || ch == 'w',
+        "caffeinate" => ch == 't' || ch == 'w',
+        "prlimit" => ch == 'p' || ch == 'o',
+        "numactl" => ch == 'C' || ch == 'N' || ch == 'm' || ch == 'p' || ch == 'i' || ch == 'P' || ch == 'w',
+        "sem" => ch == 'j',
+        "cgexec" => ch == 'g',
+        "faketime" => ch == 'f' || ch == 'm' || ch == 'p',
         _ => false,
     }
 }
@@ -234,9 +268,10 @@ priv fn is_wrapper_inline_flag(cmd: str, flag: str) -> bool {
     if is_shell(cmd) { return flag == "-c" }
     match cmd {
         "python" | "python3" | "python2" | "pypy" | "pypy3" | "expect" => flag == "-c",
-        "perl" | "ruby" | "lua" | "luajit" | "Rscript" => flag == "-e",
+        "perl" => flag == "-e" || flag == "-E",
+        "ruby" | "lua" | "luajit" | "Rscript" => flag == "-e",
         "node" | "nodejs" => flag == "-e" || flag == "-p" || flag == "--eval" || flag == "--print",
-        "bun" => flag == "-e" || flag == "--eval" || flag == "--print",
+        "bun" => flag == "-e" || flag == "-p" || flag == "--eval" || flag == "--print",
         "php" => flag == "-r",
         "powershell" | "pwsh" => flag == "-Command" || flag == "-c",
         _ => false,
@@ -247,10 +282,122 @@ priv fn is_wrapper_inline_short(cmd: str, ch: u8) -> bool {
     if is_shell(cmd) { return ch == 'c' }
     match cmd {
         "python" | "python3" | "python2" | "pypy" | "pypy3" | "expect" | "powershell" | "pwsh" => ch == 'c',
-        "perl" | "ruby" | "lua" | "luajit" | "Rscript" | "bun" => ch == 'e',
-        "node" | "nodejs" => ch == 'e' || ch == 'p',
+        "perl" => ch == 'e' || ch == 'E',
+        "ruby" | "lua" | "luajit" | "Rscript" => ch == 'e',
+        "node" | "nodejs" | "bun" => ch == 'e' || ch == 'p',
         "php" => ch == 'r',
         _ => false,
+    }
+}
+
+priv fn is_interp_attached_opt(cmd: str, ch: u8) -> bool {
+    match cmd {
+        "perl" => match ch { 'I' | 'M' | 'm' | 'x' | 'C' | '0' | 'l' | 'D' | 'F' | 'i' | 'd' => true, _ => false },
+        "ruby" => match ch { 'I' | 'r' | 'C' | 'E' | 'F' | 'K' | 'x' | 'i' | '0' | 'W' => true, _ => false },
+        "lua" | "luajit" => ch == 'l',
+        _ => false,
+    }
+}
+
+priv fn perl_flags(args: [str], limit: u64) -> FlagBits {
+    let fb = FlagBits {}
+    let n: u64 = if limit < args.len() { limit } else { args.len() }
+    for i in 0..n {
+        let a = args[i]
+        let ab: [u8] = a
+        if ab.len() > 1 && ab[0] == '-' && ab[1] != '-' {
+            for k in 1..ab.len() {
+                let ch: u8 = ab[k]
+                flag_bits_set(mut fb, ch)
+                if is_interp_attached_opt("perl", ch) || ch == 'e' || ch == 'E' {
+                    break
+                }
+            }
+        }
+    }
+    fb
+}
+
+priv fn is_pwsh_value_opt(low: str) -> bool {
+    match low {
+        "-executionpolicy" | "-ex" | "-ep" | "-workingdirectory" | "-wd" | "-custompipename" | "-inputformat" | "-inp" | "-if" | "-outputformat" | "-o" | "-of" | "-version" | "-v" | "-configurationname" | "-config" | "-settingsfile" | "-windowstyle" | "-w" | "-psconsolefile" => true,
+        _ => false,
+    }
+}
+
+priv fn is_stdin_code_placeholder(code: str) -> bool {
+    // ^\s*(?:eval\s+)?["']?(?:\{\}|\$[@*0-9]|\$\{[@*0-9]\}|__SUBST__)?["']?\s*$
+    let t = code.trim()
+    let b: [u8] = t
+    let p: u64 = 0
+    if bytes_starts_with(b, "eval") && b.len() > 4 && is_ascii_space(b[4]) {
+        p = 4
+        while p < b.len() && is_ascii_space(b[p]) { p += 1 }
+    }
+    let e: u64 = b.len()
+    if p < e && (b[p] == '"' || b[p] == '\'') { p += 1 }
+    if e > p && (b[e - 1] == '"' || b[e - 1] == '\'') { e -= 1 }
+    let core = b[p..e]
+    if core.len() == 0 || bytes_eq_str(core, "{}") || bytes_eq_str(core, "__SUBST__") {
+        return true
+    }
+    if core.len() == 2 && core[0] == '$' && (core[1] == '@' || core[1] == '*' || is_ascii_digit(core[1])) {
+        return true
+    }
+    if core.len() == 4 && core[0] == '$' && core[1] == '{' && core[3] == '}' && (core[2] == '@' || core[2] == '*' || is_ascii_digit(core[2])) {
+        return true
+    }
+    false
+}
+
+priv fn perl_inline_runs_code(code: str) -> bool {
+    let b: [u8] = code
+    if bytes_find_byte_from(b, '`', 0) is .Some(_) { return true }
+    let kws: [str; 9] = ["system", "exec", "qx", "open", "unlink", "rmdir", "eval", "fork", "socket"]
+    for kw in kws {
+        if has_word_cs(b, kw) { return true }
+    }
+    false
+}
+
+priv fn ssh_option_commands(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) {
+    let n: u64 = args.len()
+    for k in 0..n {
+        let a = args[k]
+        if a == "--" { break }
+        let ab: [u8] = a
+        let opt: str = if a == "-o" && k + 1 < n {
+            args[k + 1].clone()
+        } else if ab.len() > 2 && ab[0] == '-' && ab[1] == 'o' {
+            slice_str(a, 2, ab.len())
+        } else {
+            continue
+        }
+        let ob: [u8] = opt
+        let on: u64 = ob.len()
+        let p: u64 = 0
+        while p < on && is_ascii_space(ob[p]) { p += 1 }
+        let ks: u64 = p
+        while p < on && is_ascii_alpha(ob[p]) { p += 1 }
+        if p == ks { continue }
+        let raw_key = slice_str(opt, ks, p)
+        let key = to_lower_ascii(raw_key)
+        let floor_msg: str = match key {
+            "proxycommand" => "",
+            "localcommand" => "ssh LocalCommand runs a local command",
+            "knownhostscommand" => "ssh KnownHostsCommand runs a local command",
+            "remotecommand" => "ssh RemoteCommand runs a command on the remote host",
+            _ => continue,
+        }
+        while p < on && is_ascii_space(ob[p]) { p += 1 }
+        if p >= on { continue }
+        if ob[p] == '=' {
+            p += 1
+            while p < on && is_ascii_space(ob[p]) { p += 1 }
+        }
+        let val = slice_str(opt, p, on)
+        if to_lower_ascii(val.trim()) == "none" { continue }
+        run_nested(mut seg, mut extras, val, depth, mut ctx, "ssh $raw_key: ", floor_msg)
     }
 }
 
@@ -303,23 +450,32 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
     let module: Option<str> = .None
     let encoded: bool = false
     let stdin_flag: bool = false
-    let interactive: bool = false
     let after: Vec<str> = []
 
+    seg.interp = cmd.clone()
     let i: u64 = 0
     let n: u64 = args.len()
+    let rest_at: u64 = n
     let cmd_b: [u8] = cmd
     let is_py: bool = bytes_starts_with(cmd_b, "python") || bytes_starts_with(cmd_b, "pypy")
-    let is_pwsh: bool = bytes_starts_with(cmd_b, "pwsh") || cmd == "powershell"
+    let is_pwsh: bool = cmd == "pwsh" || cmd == "powershell"
 
     while i < n {
         let a = args[i]
         if a == "--" {
+            if stdin_flag { break }
             if i + 1 < n { script = .Some(args[i + 1].clone()) }
             break
         }
         if is_wrapper_inline_flag(cmd, a) {
-            inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
+            let code = if i + 1 < n { args[i + 1].clone() } else { "" }
+            rest_at = i + 2
+            if code == "--" && w.kind == .Shell {
+                inline_code = .Some(if i + 2 < n { args[i + 2].clone() } else { "" })
+                rest_at = i + 3
+            } else {
+                inline_code = .Some(move code)
+            }
             break
         }
         let ab: [u8] = a
@@ -327,6 +483,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             let (name, has_eq, val) = partition_eq(a)
             if is_wrapper_inline_flag(cmd, name) {
                 inline_code = .Some(if has_eq { val } else if i + 1 < n { args[i + 1].clone() } else { "" })
+                rest_at = if has_eq { i + 1 } else { i + 2 }
                 break
             }
             if name == "--module" && is_py {
@@ -347,74 +504,96 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
                 encoded = true
                 break
             }
-            if name == "--interactive" || name == "--login" {
-                interactive = true
-            }
-            i += 1
-            continue
-        }
-        if ab.len() > 1 && ab[0] == '-' {
-            let hit: Option<u64> = .None
-            for k in 1..ab.len() {
-                if is_wrapper_inline_short(cmd, ab[k]) {
-                    hit = .Some(k)
-                    break
-                }
-            }
-            if hit is .Some(hk) {
-                if hk + 1 < ab.len() {
-                    inline_code = .Some(slice_str(a, hk + 1, ab.len()))
-                } else {
-                    inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
-                }
-                break
-            }
-            if is_py {
-                if bytes_find_byte_from(ab, 'm', 1) is .Some(mk) {
-                    let has_tail: bool = mk + 1 < ab.len()
-                    module = .Some(if has_tail { slice_str(a, mk + 1, ab.len()) } else if i + 1 < n { args[i + 1].clone() } else { "" })
-                    let start_after: u64 = if has_tail { i + 1 } else { i + 2 }
-                    for j in start_after..n { after.push(args[j].clone()) }
-                    break
-                }
-            }
-            if is_pwsh {
-                let ds: u64 = 0
-                let de: u64 = ab.len()
-                while ds < de && ab[ds] == '-' { ds += 1 }
-                while de > ds && ab[de - 1] == '-' { de -= 1 }
-                let stripped = slice_str(a, ds, de)
-                if stripped == "e" || stripped == "enc" || stripped == "ea" {
-                    encoded = true
-                    break
-                }
-                if stripped == "f" || stripped == "file" {
-                    if i + 1 < n { script = .Some(args[i + 1].clone()) }
-                    break
-                }
-            }
-            if bytes_find_byte_from(ab, 'i', 1) is .Some(_) {
-                if is_shell(cmd) || cmd == "python" || cmd == "python3" || cmd == "node" || cmd == "nodejs" || cmd == "lua" || cmd == "php" || cmd == "ruby" {
-                    interactive = true
-                }
-            }
-            if bytes_find_byte_from(ab, 's', 1) is .Some(_) && is_shell(cmd) {
-                stdin_flag = true
-            }
-            let vhit: Option<u64> = .None
-            for k in 1..ab.len() {
-                if is_wrapper_short_opt(cmd, ab[k]) {
-                    vhit = .Some(k)
-                    break
-                }
-            }
-            if vhit is .Some(vk) {
-                if vk < ab.len() - 1 { i += 1 } else { i += 2 }
+            if !has_eq && is_wrapper_long_opt(cmd, name) {
+                i += 2
             } else {
                 i += 1
             }
             continue
         }
+        if ab.len() > 1 && ab[0] == '+' && is_shell(cmd) {
+            i += if a == "+o" || a == "+O" { 2 } else { 1 }
+            continue
+        }
+        if a == "-f" && (cmd == "php" || cmd == "expect") {
+            if i + 1 < n { script = .Some(args[i + 1].clone()) }
+            break
+        }
+        if is_pwsh && ab.len() > 1 && ab[0] == '-' {
+            let low = to_lower_ascii(a)
+            if low == "-command" || low == "-c" || low == "-cmd" {
+                inline_code = .Some(if i + 1 < n { args[i + 1].clone() } else { "" })
+                rest_at = i + 2
+                break
+            }
+            if low == "-file" || low == "-f" {
+                if i + 1 < n { script = .Some(args[i + 1].clone()) }
+                break
+            }
+            let lb: [u8] = low
+            if low == "-encodedcommand" || low == "-enc" || low == "-e" || low == "-ec" || low == "-encodedarguments" || low == "-ea" || bytes_starts_with(lb, "-enc") || bytes_starts_with(lb, "-encodedc") {
+                encoded = true
+                break
+            }
+            i += if is_pwsh_value_opt(low) { 2 } else { 1 }
+            continue
+        }
+        if ab.len() > 1 && ab[0] == '-' {
+            // Scan letter by letter: first inline, module, attached or value_short letter decides
+            let kind: u64 = 0 // 0=none, 1=inline, 2=module, 3=value
+            let k: u64 = 1
+            while k < ab.len() {
+                let ch: u8 = ab[k]
+                if is_wrapper_inline_short(cmd, ch) {
+                    kind = 1
+                    break
+                }
+                if is_py && ch == 'm' {
+                    kind = 2
+                    break
+                }
+                if is_interp_attached_opt(cmd, ch) || is_wrapper_short_opt(cmd, ch) {
+                    kind = 3
+                    break
+                }
+                k += 1
+            }
+            if kind == 1 {
+                if k + 1 < ab.len() {
+                    inline_code = .Some(slice_str(a, k + 1, ab.len()))
+                    rest_at = i + 1
+                } else {
+                    let code = if i + 1 < n { args[i + 1].clone() } else { "" }
+                    rest_at = i + 2
+                    if code == "--" && w.kind == .Shell {
+                        inline_code = .Some(if i + 2 < n { args[i + 2].clone() } else { "" })
+                        rest_at = i + 3
+                    } else {
+                        inline_code = .Some(move code)
+                    }
+                }
+                break
+            }
+            if kind == 2 {
+                let has_tail: bool = k + 1 < ab.len()
+                module = .Some(if has_tail { slice_str(a, k + 1, ab.len()) } else if i + 1 < n { args[i + 1].clone() } else { "" })
+                let start_after: u64 = if has_tail { i + 1 } else { i + 2 }
+                for j in start_after..n { after.push(args[j].clone()) }
+                break
+            }
+            if is_shell(cmd) {
+                for si in 1..k {
+                    if ab[si] == 's' { stdin_flag = true }
+                }
+            }
+            if kind == 3 && k == ab.len() - 1 && is_wrapper_short_opt(cmd, ab[k]) {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if stdin_flag { break }
         script = .Some(a.clone())
         break
     }
@@ -424,16 +603,20 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
         return []
     }
     if inline_code is .Some(code) {
+        if seg.xargs && is_stdin_code_placeholder(code) {
+            seg.info.interpreter_stdin = true
+            return []
+        }
         if w.kind == .Shell {
             let r = analyze(code, depth + 1, mut ctx)
             absorb_into(mut seg, mut extras, move r, "$cmd -c: ", ctx.detailed)
             return []
         }
         if cmd == "perl" {
-            let fb = flag_chars(args)
+            let fb = perl_flags(args, rest_at)
             if flag_bits_has(fb, 'i') || flag_bits_has(fb, 'p') {
-                if i < n {
-                    for j in (i + 1)..n {
+                if rest_at < n {
+                    for j in rest_at..n {
                         let f = args[j]
                         let fb2: [u8] = f
                         if fb2.len() == 0 || fb2[0] != '-' {
@@ -444,6 +627,9 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
                 }
                 if check_inline_risky(code) is .Some(why) {
                     seg_add_one(mut seg, .Risky, why)
+                }
+                if perl_inline_runs_code(code) {
+                    seg_add_one(mut seg, .Review, "perl -p/-i code runs commands or opens files")
                 }
                 return []
             }
@@ -472,7 +658,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
         return []
     }
     if script is .Some(sc) {
-        if sc != "-" {
+        if !is_stdin_path(sc) {
             let p = norm(sc)
             seg.info.executes = true
             if sc == "__PSUBST__" {
@@ -486,9 +672,6 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             }
             return []
         }
-    }
-    if interactive && !stdin_flag {
-        return []
     }
     seg.info.interpreter_stdin = true
     []
@@ -515,6 +698,10 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             let reason = wrapper_reason(cmd)
             for s in seen {
                 if s == "-i" || s == "-s" || s == "--login" || s == "--shell" {
+                    if rest.len() > 0 {
+                        seg_add_one(mut seg, w.floor, "$reason (through a login shell)")
+                        return .Some(move rest)
+                    }
                     seg_add_one(mut seg, w.floor, "$reason (opens an interactive shell)")
                     return .Some([])
                 }
@@ -558,6 +745,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some([])
         },
         .Ssh => {
+            ssh_option_commands(args, mut seg, depth, mut ctx, mut extras)
             let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() >= 2 {
                 seg.info.network = true
@@ -586,6 +774,7 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
         },
         .Xargs | .Parallel => {
             let (rest, _) = split_wrapper_opts(cmd, args)
+            seg.xargs = true
             let trimmed: Vec<str> = if w.kind == .Parallel {
                 let cut: u64 = rest.len()
                 for i in 0..rest.len() {
@@ -594,8 +783,23 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
                         break
                     }
                 }
+                if rest.len() > 0 && cut == 0 {
+                    for i in 1..rest.len() {
+                        let c = rest[i]
+                        if c != ":::" && c != "::::" && c != ":::+" && c != "::::+" {
+                            let r = analyze(c, depth + 1, mut ctx)
+                            absorb_into(mut seg, mut extras, move r, "parallel: ", ctx.detailed)
+                        }
+                    }
+                    return .Some([])
+                }
                 let t: Vec<str> = Vec.with_capacity(cut)
                 for i in 0..cut { t.push(rest[i].clone()) }
+                if t.len() == 0 {
+                    seg.info.interpreter_stdin = true
+                    seg.interp = "sh"
+                    return .Some([])
+                }
                 t
             } else {
                 rest
@@ -609,6 +813,38 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some(move trimmed)
         },
         .Env => {
+            let split_opt: Option<str> = .None
+            let tail_start: u64 = args.len()
+            for j in 0..args.len() {
+                let a = args[j]
+                let ab: [u8] = a
+                if (a == "-S" || a == "--split-string") && j + 1 < args.len() {
+                    split_opt = .Some(args[j + 1].clone())
+                    tail_start = j + 2
+                    break
+                }
+                if bytes_starts_with(ab, "--split-string=") {
+                    let (_, _, v) = partition_eq(a)
+                    split_opt = .Some(move v)
+                    tail_start = j + 1
+                    break
+                }
+                if ab.len() > 2 && ab[0] == '-' && ab[1] == 'S' {
+                    split_opt = .Some(slice_str(a, 2, ab.len()))
+                    tail_start = j + 1
+                    break
+                }
+                if ab.len() == 0 || ab[0] != '-' { break }
+            }
+            if split_opt is .Some(sp) {
+                let parsed: Option<Vec<str>> = try { .Some(tokenize(sp)?) } catch { ParseError {} => .None }
+                if parsed is .Some(toks) {
+                    for j in tail_start..args.len() { toks.push(args[j].clone()) }
+                    return .Some(strip_prefix_words(toks, mut seg))
+                }
+                seg_add_one(mut seg, .Review, "env -S string could not be parsed")
+                return .Some([])
+            }
             let (rest, _) = split_wrapper_opts(cmd, args)
             let stripped = strip_prefix_words(rest, mut seg)
             if stripped.len() == 0 {
@@ -730,10 +966,12 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             if rest.len() > 0 {
                 let sub = to_lower_ascii(rest[0])
                 if sub == "run" || sub == "exec" {
-                    let inner = slice_vec_from(rest, 1)
-                    if inner.len() > 0 && inner[0] == "--" {
-                        return .Some(slice_vec_from(inner, 1))
+                    for j in 1..rest.len() {
+                        if rest[j] == "--" {
+                            return .Some(slice_vec_from(rest, j + 1))
+                        }
                     }
+                    let (inner, _) = split_wrapper_opts(cmd, rest.view_of()[1..rest.len()])
                     return .Some(move inner)
                 }
             }
@@ -745,11 +983,71 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
                 let sub = to_lower_ascii(rest[0])
                 if sub == "run" || sub == "exec" || sub == "inject" {
                     seg_add_one(mut seg, w.floor, wrapper_reason(cmd))
-                    let inner = slice_vec_from(rest, 1)
-                    if inner.len() > 0 && inner[0] == "--" {
-                        return .Some(slice_vec_from(inner, 1))
+                    for j in 1..rest.len() {
+                        if rest[j] == "--" {
+                            return .Some(slice_vec_from(rest, j + 1))
+                        }
                     }
+                    let (inner, _) = split_wrapper_opts(cmd, rest.view_of()[1..rest.len()])
                     return .Some(move inner)
+                }
+            }
+            .None
+        },
+        .Capsh => {
+            seg_add_one(mut seg, .Review, "changes process capabilities (capsh)")
+            for j in 0..args.len() {
+                if args[j] == "--" {
+                    let out: Vec<str> = ["bash"]
+                    for k in (j + 1)..args.len() { out.push(args[k].clone()) }
+                    return .Some(move out)
+                }
+            }
+            .Some([])
+        },
+        .Faketime => {
+            let (rest, seen) = split_wrapper_opts(cmd, args)
+            if vec_contains_str(seen, "-f") {
+                return .Some(move rest)
+            }
+            .Some(slice_vec_from(rest, 1))
+        },
+        .Direnv => {
+            let (rest, _) = split_wrapper_opts(cmd, args)
+            if rest.len() > 0 && rest[0] == "exec" {
+                return .Some(slice_vec_from(rest, 2))
+            }
+            .None
+        },
+        .Entr => {
+            let (rest, seen) = split_wrapper_opts(cmd, args)
+            let has_s: bool = false
+            for x in seen {
+                let xb: [u8] = x
+                if xb.len() > 1 && xb[0] == '-' && xb[1] != '-' {
+                    if bytes_find_byte_from(xb, 's', 1) is .Some(_) { has_s = true }
+                }
+            }
+            if has_s && rest.len() > 0 {
+                run_nested(mut seg, mut extras, rest[0], depth, mut ctx, "entr -s: ", "")
+                return .Some([])
+            }
+            .Some(move rest)
+        },
+        .Nix => {
+            if cmd == "nix-shell" {
+                if opt_value(args, ["--run", "--command"]) is .Some(payload) {
+                    run_nested(mut seg, mut extras, payload, depth, mut ctx, "nix-shell --run: ", "")
+                    return .Some([])
+                }
+                return .None
+            }
+            let (rest, _) = split_wrapper_opts(cmd, args)
+            if rest.len() > 0 && (rest[0] == "develop" || rest[0] == "shell") {
+                for j in 1..rest.len() {
+                    if rest[j] == "-c" || rest[j] == "--command" {
+                        return .Some(slice_vec_from(rest, j + 1))
+                    }
                 }
             }
             .None

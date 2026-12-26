@@ -63,6 +63,92 @@ priv fn is_hist_env(name: str) -> bool {
     name == "HISTFILE" || name == "HISTSIZE" || name == "HISTFILESIZE"
 }
 
+priv fn is_exec_env(name: str) -> bool {
+    match name {
+        "GIT_CONFIG_COUNT" | "GIT_CONFIG_PARAMETERS" | "GIT_EXEC_PATH" | "GIT_TEMPLATE_DIR" | "GIT_SSH" => return true,
+        _ => (),
+    }
+    let b: [u8] = name
+    let dstart: u64 = if bytes_starts_with(b, "GIT_CONFIG_KEY_") {
+        15
+    } else if bytes_starts_with(b, "GIT_CONFIG_VALUE_") {
+        17
+    } else {
+        return false
+    }
+    if dstart >= b.len() { return false }
+    for i in dstart..b.len() {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_prog_env(name: str) -> bool {
+    match name {
+        "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "GIT_PAGER" | "GIT_ASKPASS" | "SUDO_ASKPASS" => true,
+        _ => false,
+    }
+}
+
+priv fn is_benign_prog(cmd: str) -> bool {
+    match cmd {
+        "" | "true" | "false" | ":" | "cat" | "less" | "more" | "vim" | "vi" | "nvim" | "nano" | "emacs" | "code" | "subl" | "delta" | "diff-so-fancy" | "sed" | "ed" => true,
+        _ => false,
+    }
+}
+
+priv fn is_bash_func_assign(w: str) -> bool {
+    let b: [u8] = w
+    if !bytes_starts_with(b, "BASH_FUNC_") { return false }
+    if bytes_find_byte_from(b, '=', 10) is .Some(eq) {
+        if eq >= 12 && ((b[eq - 2] == '%' && b[eq - 1] == '%') || (b[eq - 2] == '(' && b[eq - 1] == ')')) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_assign_sev(name: str, value: str) -> Option<(Verdict, str)> {
+    if is_hist_env(name) {
+        return .Some((.Review, "sets $name (disables shell history)"))
+    }
+    if is_sensitive_env(name) || is_exec_env(name) {
+        return .Some((.Review, "overrides $name (code injection vector)"))
+    }
+    if is_prog_env(name) {
+        let vb: [u8] = value
+        let st: u64 = 0
+        while st < vb.len() && is_ascii_space(vb[st]) { st += 1 }
+        let en: u64 = st
+        while en < vb.len() && !is_ascii_space(vb[en]) { en += 1 }
+        let first = if en > st { base_cmd(slice_str(value, st, en)) } else { "" }
+        let has_shell_meta: bool = bytes_contains_str(vb, "$(") || bytes_find_byte_from(vb, '`', 0) is .Some(_) || bytes_find_byte_from(vb, ';', 0) is .Some(_)
+        if !is_benign_prog(first) || has_shell_meta {
+            let clip = if vb.len() > 60 { slice_str(value, 0, 60) } else { value.clone() }
+            return .Some((.Review, "$name runs a program ($clip)"))
+        }
+    }
+    .None
+}
+
+priv fn is_device_check_too(cmd: str) -> bool {
+    cmd == "zip" || cmd == "vim" || cmd == "vi" || cmd == "nvim"
+}
+
+priv fn is_no_sniff(cmd: str) -> bool {
+    match cmd {
+        "man" | "info" | "tldr" | "whatis" | "apropos" | "help" | "which" | "whereis" | "type" | "hash" | "pgrep" | "pidof" | "ps" | "apt-cache" | "apt-file" | "dpkg-query" | "compgen" | "complete" | "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "ag" | "ack" | "locate" | "plocate" | "fd" | "fzf" | "strings" | "ldd" | "nm" | "objdump" | "readelf" | "printf" | "echo" | "cat" | "less" | "more" | "head" | "tail" | "jq" | "yq" | "git" | "sha256sum" | "md5sum" | "cmp" | "diff" => true,
+        _ => false,
+    }
+}
+
+priv fn is_auth_opt(a: str) -> bool {
+    match a {
+        "-H" | "--header" | "-u" | "--user" | "--oauth2-bearer" | "--proxy-user" | "--http-password" | "--password" | "--token" | "-t" => true,
+        _ => false,
+    }
+}
+
 priv fn is_device_content_cmd(cmd: str) -> bool {
     match cmd {
         "cat" | "cp" | "mv" | "ln" | "dd" | "tee" | "tar" | "gzip" | "gunzip" | "zcat" | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" | "lz4" | "unzip" | "zip" | "7z" | "split" | "csplit" | "truncate" | "shred" | "sort" | "head" | "tail" | "wc" | "od" | "hexdump" | "xxd" | "strings" | "base64" | "openssl" | "gpg" | "chmod" | "chown" | "chgrp" | "rm" | "rmdir" | "unlink" | "touch" | "install" | "rsync" | "scp" | "sftp" | "awk" | "gawk" | "sed" | "cut" | "tr" | "less" | "more" | "vi" | "vim" | "nano" | "emacs" | "file" | "sha256sum" | "md5sum" | "sha1sum" | "cmp" | "diff" | "patch" | "ddrescue" | "dc3dd" | "conv" | "cpio" | "uudecode" | "python" | "perl" | "node" | "ruby" | "php" | "lua" | "iconv" | "rev" | "tac" | "nl" | "uniq" | "fold" | "fmt" | "pr" | "shuf" | "bzcat" | "lzma" | "lzop" | "lz4cat" | "zstdcat" | "xzcat" | "base32" | "basenc" | "ascii85" | "uuencode" | "crc32" | "b2sum" | "cksum" | "sum" | "pv" | "buffer" | "fio" | "iozone" | "bonnie++" | "mcopy" | "sg_dd" | "sdd" | "dd_rescue" => true,
@@ -110,7 +196,5 @@ priv fn alias_cmd(cmd: str) -> str {
     if n > 4 && bytes_starts_with(b, "nix-") { return "nix" }
     if n > 7 && bytes_starts_with(b, "pacman-") { return "pacman" }
     if n > 5 && bytes_starts_with(b, "xbps-") { return "xbps" }
-    if n > 3 && bytes_starts_with(b, "gem") { return "gem" }
-    if n > 2 && bytes_starts_with(b, "go") { return "go" }
     cmd.clone()
 }

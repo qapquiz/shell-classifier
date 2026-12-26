@@ -211,21 +211,64 @@ priv fn inline_check_heredoc(text: str, ctx: Ctx) -> AnalysisResult {
     }
 }
 
-priv fn sql_check_heredoc(text: str) -> AnalysisResult {
-    let (sev, reason) = sql_severity(text)
-    if sev == .NotFlagged {
-        return new_analysis_result()
+priv fn heredoc_shell_head(prefix: str) -> Option<str> {
+    // ssh host <<EOF, sudo -i <<EOF, su - bob <<EOF: body is a shell script for that command
+    let toks: Vec<str> = try { tokenize(prefix)? } catch { ParseError {} => return .None }
+    let cut: u64 = 0
+    for k in 0..toks.len() {
+        let t = toks[k]
+        if is_chain_sep(t) || is_pipe_sep(t) || t == "(" || t == ")" {
+            cut = k + 1
+        }
     }
-    AnalysisResult {
-        verdict: sev,
-        reasons: [reason.clone()],
-        segments: [Segment {
+    let clean: Vec<str> = []
+    for k in cut..toks.len() {
+        if is_assign_var(toks[k]) is .None {
+            clean.push(toks[k].clone())
+        }
+    }
+    if clean.len() == 0 { return .None }
+    let head = base_cmd(clean[0])
+    if head == "ssh" { return .Some("ssh") }
+    if head == "sudo" || head == "doas" || head == "run0" {
+        for k in 1..clean.len() {
+            let t = clean[k]
+            if t == "-i" || t == "-s" || t == "--login" || t == "--shell" {
+                return .Some(move head)
+            }
+        }
+    }
+    if head == "su" || head == "runuser" {
+        let has_c: bool = false
+        for k in 1..clean.len() {
+            if clean[k] == "-c" || clean[k] == "--command" { has_c = true }
+        }
+        if !has_c { return .Some(move head) }
+    }
+    .None
+}
+
+priv fn sql_check_heredoc(text: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
+    let res = new_analysis_result()
+    let (sev, reason) = sql_severity(text)
+    if sev != .NotFlagged {
+        res.segments.push(Segment {
             text: "(heredoc to database client)",
             cmd: "",
             verdict: sev,
             reasons: [reason],
-        }],
+        })
     }
+    for cmd in sql_shell_escapes(text) {
+        res.segments.push(Segment {
+            text: "(database client shell escape)",
+            cmd: "",
+            verdict: .Review,
+            reasons: ["database client runs a shell command"],
+        })
+        result_absorb(mut res, analyze(cmd, depth + 1, mut ctx))
+    }
+    finish_result(move res)
 }
 
 priv fn extract_heredocs(text: str, depth: u64, mut ctx: Ctx, mut nested: Vec<AnalysisResult>) -> str {
@@ -244,43 +287,76 @@ priv fn extract_heredocs(text: str, depth: u64, mut ctx: Ctx, mut nested: Vec<An
         if !first_out { out.push_byte('\n') }
         first_out = false
         out.push_str(line)
-        if find_heredoc(line) is .Some((mstart, mend, delim)) {
-            if !in_quote(line, mstart) {
-                let body = std.bytes.Bytes.with_capacity(128)
-                let first_b: bool = true
+        i += 1
+        let ops = heredoc_ops(line)
+        for (mstart, mend, delim, quoted) in ops {
+            let body = std.bytes.Bytes.with_capacity(128)
+            let first_b: bool = true
+            while i < n && lines[i].trim() != delim {
+                if !first_b { body.push_byte('\n') }
+                first_b = false
+                body.push_str(lines[i])
                 i += 1
-                while i < n && lines[i].trim() != delim {
-                    if !first_b { body.push_byte('\n') }
-                    first_b = false
-                    body.push_str(lines[i])
-                    i += 1
-                }
-                if i < n { i += 1 }
-                let kind = heredoc_target_kind(line, mstart, mend)
-                let body_text = body.into_str_lossy()
-                match kind {
-                    .Shell => nested.push(analyze(body_text, depth + 1, mut ctx)),
-                    .CodeInterp => nested.push(inline_check_heredoc(body_text, ctx)),
-                    .Db => nested.push(sql_check_heredoc(body_text)),
-                    .None => {
-                        if has_devtcp(body_text) || has_forkbomb(body_text) {
-                            nested.push(AnalysisResult {
-                                verdict: .Risky,
-                                reasons: ["heredoc contains a network shell redirection / fork bomb"],
-                                segments: [Segment {
-                                    text: "heredoc body",
-                                    cmd: "",
-                                    verdict: .Risky,
-                                    reasons: ["heredoc contains a network shell redirection / fork bomb"],
-                                }],
-                            })
-                        }
-                    },
-                }
+            }
+            if i < n {
+                i += 1
+            } else {
+                nested.push(AnalysisResult {
+                    verdict: .Review,
+                    reasons: [],
+                    segments: [Segment {
+                        text: "<<$delim",
+                        cmd: "",
+                        verdict: .Review,
+                        reasons: ["heredoc <<$delim is never terminated"],
+                    }],
+                })
+            }
+            let body_text = body.into_str_lossy()
+            if heredoc_shell_head(slice_str(line, 0, mstart)) is .Some(remote) {
+                nested.push(AnalysisResult {
+                    verdict: .Review,
+                    reasons: [],
+                    segments: [Segment {
+                        text: "$remote <<$delim",
+                        cmd: "",
+                        verdict: .Review,
+                        reasons: ["heredoc script run by $remote"],
+                    }],
+                })
+                nested.push(analyze(body_text, depth + 1, mut ctx))
                 continue
             }
+            let kind = heredoc_target_kind(line, mstart, mend)
+            match kind {
+                .Shell => {
+                    nested.push(analyze(body_text, depth + 1, mut ctx))
+                    continue
+                },
+                .CodeInterp => {
+                    nested.push(inline_check_heredoc(body_text, ctx))
+                    continue
+                },
+                _ => (),
+            }
+            if !quoted {
+                let _ = extract_substitutions(body_text, depth, mut ctx, mut nested)
+            }
+            if kind == .Db {
+                nested.push(sql_check_heredoc(body_text, depth, mut ctx))
+            } else if has_devtcp(body_text) || has_forkbomb(body_text) {
+                nested.push(AnalysisResult {
+                    verdict: .Risky,
+                    reasons: ["heredoc contains a network shell redirection / fork bomb"],
+                    segments: [Segment {
+                        text: "heredoc body",
+                        cmd: "",
+                        verdict: .Risky,
+                        reasons: ["heredoc contains a network shell redirection / fork bomb"],
+                    }],
+                })
+            }
         }
-        i += 1
     }
     out.into_str_lossy()
 }
@@ -321,6 +397,16 @@ priv fn extract_substitutions(text: str, depth: u64, mut ctx: Ctx, mut nested: V
             dq = !dq
         } else if !sq && i + 2 < n && c == '$' && b[i + 1] == '(' && b[i + 2] == '(' {
             if match_paren(b, i + 1) is .Some(j) {
+                if j > i + 3 {
+                    let inner_end: u64 = if j >= 1 { j - 1 } else { j }
+                    if inner_end > i + 3 {
+                        let inner = slice_str(text, i + 3, inner_end)
+                        let ib: [u8] = inner
+                        if bytes_contains_str(ib, "$(") || bytes_find_byte_from(ib, '`', 0) is .Some(_) {
+                            let _ = extract_substitutions(inner, depth, mut ctx, mut nested)
+                        }
+                    }
+                }
                 i = if j + 1 < n && b[j + 1] == ')' { j + 2 } else { j + 1 }
                 out.push_str("__SUBST__")
                 continue
@@ -346,6 +432,7 @@ priv fn extract_substitutions(text: str, depth: u64, mut ctx: Ctx, mut nested: V
             let end_idx: u64 = if j_opt is .Some(j) { j } else { n }
             let r = analyze(slice_str(text, i + 2, end_idx), depth + 1, mut ctx)
             if r.info.network { ctx.ps_net = true }
+            if c == '>' && r.info.interpreter_stdin { ctx.ps_exec = true }
             nested.push(move r)
             out.push_str("__PSUBST__")
             i = if j_opt is .Some(j) { j + 1 } else { n }
@@ -490,20 +577,36 @@ priv fn split_redirects(tokens: [str]) -> (Vec<str>, Vec<(bool, str)>, Vec<str>)
     (words, redirs, herestrings)
 }
 
+priv fn run_nested(mut seg: Segment, mut extras: Vec<Segment>, cmdline: str, depth: u64, mut ctx: Ctx, prefix: str, floor: str) {
+    if floor.len() > 0 {
+        seg_add_one(mut seg, .Review, floor)
+    }
+    if !is_blank(cmdline) {
+        let r = analyze(cmdline, depth + 1, mut ctx)
+        absorb_into(mut seg, mut extras, move r, prefix, ctx.detailed)
+    }
+}
+
 priv fn strip_prefix_words(words: Vec<str>, mut seg: Segment) -> Vec<str> {
     let i: u64 = 0
     let n: u64 = words.len()
     while i < n {
         let w = words[i]
+        if w == "case" || w == "for" || w == "select" {
+            return []
+        }
         if is_prefix_strip_word(w) {
             i += 1
             continue
         }
-        if is_assign_var(w) is .Some(name) {
-            if is_hist_env(name) {
-                seg_add_one(mut seg, .Review, "sets $name (disables shell history)")
-            } else if is_sensitive_env(name) {
-                seg_add_one(mut seg, .Review, "overrides $name (code injection vector)")
+        if is_bash_func_assign(w) {
+            seg_add_one(mut seg, .Review, "exports a bash function through the environment (BASH_FUNC_*)")
+            i += 1
+            continue
+        }
+        if parse_assign(w) is .Some((name, val)) {
+            if env_assign_sev(name, val) is .Some((v, why)) {
+                seg_add_one(mut seg, v, why)
             } else if is_secret_var_name(name) {
                 seg.info.secret = true
                 seg_add_one(mut seg, .Review, "sets a secret-looking variable ($name) on the command line")
@@ -527,6 +630,7 @@ priv fn strip_prefix_words(words: Vec<str>, mut seg: Segment) -> Vec<str> {
 priv fn default_rule(word0: str, mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<str>) {
     let cmd = base_cmd(word0)
     if cmd == "__SUBST__" {
+        seg.info.interpreter_stdin = true
         return if ctx.net_subst {
             (.Risky, ["executes command-substitution output fetched from the network"])
         } else {
@@ -534,6 +638,7 @@ priv fn default_rule(word0: str, mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<st
         }
     }
     if cmd == "__PSUBST__" {
+        seg.info.interpreter_stdin = true
         return if ctx.ps_net {
             (.Risky, ["executes process-substitution output fetched from the network"])
         } else {
@@ -557,6 +662,122 @@ priv fn default_rule(word0: str, mut seg: Segment, ctx: Ctx) -> (Verdict, Vec<st
     (.NotFlagged, [])
 }
 
+priv fn is_dynamic_word(w: str) -> bool {
+    if w == "[" || w == "[[" || w == "__SUBST__" || w == "__PSUBST__" { return false }
+    let b = base_cmd(w)
+    if b == "__SUBST__" || b == "__PSUBST__" { return false }
+    let wb: [u8] = w
+    bytes_find_byte_from(wb, '$', 0) is .Some(_) || bytes_contains_str(wb, "__SUBST__") || bytes_contains_str(wb, "__PSUBST__") || has_glob_char(wb)
+}
+
+priv fn is_auth_header_value(a: str) -> bool {
+    let ab: [u8] = a
+    if bytes_starts_with(ab, "-H") || bytes_starts_with(ab, "--header=") || bytes_starts_with(ab, "-u") || bytes_starts_with(ab, "--user=") {
+        return true
+    }
+    let t = a.trim()
+    let tb: [u8] = t
+    let p: u64 = if bytes_starts_with_ci(tb, "proxy-authorization") {
+        19
+    } else if bytes_starts_with_ci(tb, "authorization") {
+        13
+    } else {
+        return false
+    }
+    while p < tb.len() && is_ascii_space(tb[p]) { p += 1 }
+    p < tb.len() && tb[p] == ':'
+}
+
+priv fn sniff_unknown(mut seg: Segment, cmd: str, words: [str], depth: u64, mut ctx: Ctx) {
+    if words.len() < 3 { return }
+    for k in 1..(words.len() - 1) {
+        let w = words[k]
+        let wb: [u8] = w
+        if (wb.len() > 0 && wb[0] == '-') || bytes_find_byte_from(wb, '=', 0) is .Some(_) {
+            continue
+        }
+        let b = base_cmd(w)
+        let ba = alias_cmd(b)
+        if has_rule(b) || has_wrapper(b) || has_rule(ba) || has_wrapper(ba) {
+            if depth + 1 > MAX_DEPTH { return }
+            let tail = words[k..words.len()]
+            let (s2, ex2) = classify_segment(tail, depth + 1, mut ctx, false)
+            let worst_v: Verdict = s2.verdict
+            let worst_why: str = if s2.reasons.len() > 0 { s2.reasons[0].clone() } else { verdict_str(s2.verdict) }
+            for e in ex2 {
+                if e.verdict > worst_v {
+                    worst_v = e.verdict
+                    worst_why = if e.reasons.len() > 0 { e.reasons[0].clone() } else { verdict_str(e.verdict) }
+                }
+            }
+            if worst_v != .NotFlagged {
+                let joined = shlex_join(tail)
+                let clip = if joined.len() > 60 { slice_str(joined, 0, 60) } else { joined }
+                seg_add_one(mut seg, .Review, "$cmd is not known to the classifier and may run `$clip` ($worst_why)")
+            }
+        }
+        return
+    }
+}
+
+priv fn stdin_feeds(mut seg: Segment, redirs: Vec<(bool, str)>, herestrings: Vec<str>, words: [str], depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) {
+    if ctx.ps_exec {
+        let has_ps: bool = slice_contains_str(words, "__PSUBST__")
+        if !has_ps {
+            for (is_write, p) in redirs {
+                if is_write && p == "__PSUBST__" {
+                    has_ps = true
+                    break
+                }
+            }
+        }
+        if has_ps {
+            seg.info.interpreter_stdin = true
+            if seg.info.network {
+                seg_add_one(mut seg, .Risky, "network output fed into an interpreter through a process substitution")
+            }
+        }
+    }
+    for hs in herestrings {
+        if is_db_client(seg.cmd) {
+            let (v, why) = sql_severity(hs)
+            if v != .NotFlagged {
+                seg_add_one(mut seg, v, "SQL here-string: $why")
+            }
+            for c in sql_shell_escapes(hs) {
+                let sc = seg.cmd.clone()
+                run_nested(mut seg, mut extras, c, depth, mut ctx, "$sc shell escape: ", "database client runs a shell command")
+            }
+        }
+        if seg.info.interpreter_stdin {
+            if seg.interp.len() == 0 || is_shell(seg.interp) {
+                let lbl = if seg.interp.len() > 0 { seg.interp.clone() } else { "shell" }
+                let r = analyze(hs, depth + 1, mut ctx)
+                absorb_into(mut seg, mut extras, move r, "$lbl <<<: ", ctx.detailed)
+            } else {
+                let (v, why) = inline_code_sev(hs, ctx)
+                seg_add_many(mut seg, v, why)
+            }
+        } else if !is_db_client(seg.cmd) && (has_devtcp(hs) || has_forkbomb(hs)) {
+            seg_add_one(mut seg, .Risky, "here-string contains a network shell redirection / fork bomb")
+        }
+    }
+    if seg.info.interpreter_stdin {
+        for (is_write, path) in redirs {
+            if !is_write {
+                if path == "__PSUBST__" {
+                    seg_add_one(mut seg, if ctx.ps_net { .Risky } else { .Review }, "interpreter reads the output of a process substitution")
+                } else if !is_stream_target(path) {
+                    seg.info.executes = true
+                    if is_temp(path) {
+                        seg_add_one(mut seg, .Review, "executes a script from a world-writable directory")
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn lookup_rule_name(cmd: str, declined: bool) -> Option<str> {
     if declined {
         if has_rule(cmd) { return .Some(cmd.clone()) }
@@ -570,7 +791,9 @@ priv fn lookup_rule_name(cmd: str, declined: bool) -> Option<str> {
     .None
 }
 
-priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: bool) -> (Segment, Vec<Segment>) {
+priv fn classify_segment(raw_tokens: [str], depth: u64, mut ctx: Ctx, need_text: bool) -> (Segment, Vec<Segment>) {
+    let exp_tokens: Vec<str> = if ctx.brace_groups.len() > 0 { expand_braces(raw_tokens, ctx) } else { [] }
+    let tokens: [str] = if ctx.brace_groups.len() > 0 { exp_tokens.view_of() } else { raw_tokens }
     let seg = Segment { text: if need_text { shlex_join(tokens) } else { "" } }
     let extras: Vec<Segment> = []
     let (words0, redirs, herestrings) = split_redirects(tokens)
@@ -578,7 +801,7 @@ priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: boo
         if is_write {
             let (s, why) = write_target_sev(path)
             seg_add_one(mut seg, s, why)
-            if s == .NotFlagged && !is_stream_target(path) {
+            if s == .NotFlagged && !is_stream_target(path) && path != "__PSUBST__" {
                 seg.writes_file = true
             }
         } else {
@@ -612,22 +835,31 @@ priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: boo
             words = strip_prefix_words(new_words, mut seg)
         }
     }
-    if words.len() > 0 {
+    if words.len() > 0 && is_dynamic_word(words[0]) {
+        seg.cmd = words[0].clone()
+        seg.info.interpreter_stdin = true
+        let w0 = words[0]
+        seg_add_one(mut seg, .Review, "command name is built at runtime ($w0), cannot be resolved statically")
+    } else if words.len() > 0 {
         let cmd = base_cmd(words[0])
         seg.cmd = cmd.clone()
         let rule_opt = lookup_rule_name(cmd, declined)
         let args_view = words.view_of()[1..words.len()]
+        let had_rule: bool = rule_opt is .Some(_)
         if rule_opt is .Some(rname) {
             let (v, why) = dispatch_rule(rname, args_view, mut seg, depth, mut ctx, mut extras)
             seg_add_many(mut seg, v, why)
         } else {
             let (v, why) = default_rule(words[0], mut seg, ctx)
             seg_add_many(mut seg, v, why)
-            if is_device_content_cmd(cmd) {
-                for a in args_view {
-                    if is_block_device(a) {
-                        seg_add_one(mut seg, .Risky, "accesses raw block device $a")
-                    }
+        }
+        if !had_rule && !declined && words.len() > 2 && !is_no_sniff(cmd) && !is_metadata_cmd(cmd) {
+            sniff_unknown(mut seg, cmd, words.view_of(), depth, mut ctx)
+        }
+        if (!had_rule || is_device_check_too(cmd)) && is_device_content_cmd(cmd) {
+            for a in args_view {
+                if is_block_device(a) {
+                    seg_add_one(mut seg, .Risky, "accesses raw block device $a")
                 }
             }
         }
@@ -635,26 +867,7 @@ priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: boo
         seg.cmd = if tokens.len() > 0 { base_cmd(tokens[0]) } else { "" }
     }
 
-    // Analyze here-strings (<<<) passed into shells, interpreters, or DB clients
-    for hs in herestrings {
-        if seg.info.interpreter_stdin {
-            if is_shell(seg.cmd) {
-                let r = analyze(hs, depth + 1, mut ctx)
-                absorb_into(mut seg, mut extras, move r, "${seg.cmd} <<<: ", ctx.detailed)
-            } else {
-                let (v, why) = inline_code_sev(hs, ctx)
-                seg_add_many(mut seg, v, why)
-            }
-        } else if is_db_client(seg.cmd) {
-            let (v, why) = sql_severity(hs)
-            if v != .NotFlagged {
-                let c = seg.cmd.clone()
-                seg_add_one(mut seg, v, "SQL via here-string into $c: $why")
-            }
-        } else if has_devtcp(hs) || has_forkbomb(hs) {
-            seg_add_one(mut seg, .Risky, "here-string contains a network shell redirection / fork bomb")
-        }
-    }
+    stdin_feeds(mut seg, redirs, herestrings, words.view_of(), depth, mut ctx, mut extras)
 
     // Generic secret scan
     let family: bool = is_ssh_family(seg.cmd)
@@ -666,6 +879,10 @@ priv fn classify_segment(tokens: [str], depth: u64, mut ctx: Ctx, need_text: boo
             if ctx.secret_subst {
                 seg.info.secret = true
                 seg_add_one(mut seg, .Review, "uses output of a command substitution that reads secrets")
+                let auth_header: bool = is_auth_opt(prev) || is_auth_header_value(a)
+                if seg.info.network && bytes_contains_str(ab, "__SUBST__") && !auth_header {
+                    seg_add_one(mut seg, .Risky, "sends the output of a secret-reading command over the network")
+                }
             }
             if ctx.net_subst || ctx.ps_net {
                 seg.info.network = true
@@ -706,7 +923,41 @@ priv fn pipeline_non_flag_text(segs: Vec<Segment>, end_idx: u64) -> str {
     out.into_str_lossy()
 }
 
-priv fn apply_pipeline_rules(mut group: Vec<Segment>) {
+priv fn is_echo_flag_cluster(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2 || b[0] != '-' { return false }
+    for i in 1..b.len() {
+        let c: u8 = b[i]
+        if c != 'n' && c != 'e' && c != 'E' { return false }
+    }
+    true
+}
+
+priv fn echoed_text(u: Segment) -> Option<str> {
+    if u.cmd != "echo" && u.cmd != "printf" { return .None }
+    let toks: Vec<str> = try { tokenize(u.text)? } catch { ParseError {} => return .None }
+    let start_opt: Option<u64> = .None
+    for j in 0..toks.len() {
+        if base_cmd(toks[j]) == u.cmd {
+            start_opt = .Some(j + 1)
+            break
+        }
+    }
+    let .Some(idx) = start_opt else { return .None }
+    let esc: bool = u.cmd == "printf"
+    if u.cmd == "echo" {
+        while idx < toks.len() && is_echo_flag_cluster(toks[idx]) {
+            let tb: [u8] = toks[idx]
+            if bytes_find_byte_from(tb, 'e', 1) is .Some(_) { esc = true }
+            idx += 1
+        }
+    }
+    if idx >= toks.len() { return .None }
+    let joined = join_spaces_from(toks, idx)
+    .Some(if esc { ansi_c_decode(joined) } else { joined })
+}
+
+priv fn apply_pipeline_rules(mut group: Vec<Segment>, depth: u64, mut ctx: Ctx) {
     let n: u64 = group.len()
     if n < 2 { return }
     for i in 1..n {
@@ -737,6 +988,22 @@ priv fn apply_pipeline_rules(mut group: Vec<Segment>) {
             seg_add_one(mut group[i], .Review, "writes network output to a file")
         }
         if group[i].info.interpreter_stdin {
+            if depth < MAX_DEPTH {
+                if echoed_text(group[i - 1]) is .Some(echoed) {
+                    let interp = group[i].interp
+                    if interp.len() == 0 || is_shell(interp) || interp == "sh" {
+                        let r = analyze(echoed, depth + 1, mut ctx)
+                        if r.verdict != .NotFlagged {
+                            let rs: Vec<str> = Vec.with_capacity(r.reasons.len())
+                            for x in r.reasons { rs.push("piped script: $x") }
+                            seg_add_many(mut group[i], r.verdict, rs)
+                        }
+                    } else {
+                        let (v, why) = inline_code_sev(echoed, ctx)
+                        seg_add_many(mut group[i], v, why)
+                    }
+                }
+            }
             if up_net || up_netcat {
                 seg_add_one(mut group[i], .Risky, "network output piped into an interpreter (remote code execution)")
             } else if up_decoder {
@@ -824,19 +1091,16 @@ priv fn apply_chain_rules(mut groups: Vec<Vec<Segment>>) {
     }
 }
 
-priv fn tokens_have_db_pipe(tokens: [str]) -> bool {
-    let has_pipe: bool = false
-    let has_db: bool = false
+priv fn tokens_need_pipe_text(tokens: [str]) -> bool {
     for t in tokens {
-        if is_pipe_sep(t) { has_pipe = true }
-        else if is_db_client(base_cmd(t)) { has_db = true }
+        if is_pipe_sep(t) { return true }
     }
-    has_pipe && has_db
+    false
 }
 
 priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResult {
     let res = new_analysis_result()
-    let need_text: bool = ctx.detailed || tokens_have_db_pipe(tokens)
+    let need_text: bool = ctx.detailed || tokens_need_pipe_text(tokens)
     let groups: Vec<Vec<Segment>> = []
     let group: Vec<Segment> = []
     let group_extras: Vec<Vec<Segment>> = []
@@ -949,7 +1213,7 @@ priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResul
     }
 
     for g in mut groups {
-        apply_pipeline_rules(mut g)
+        apply_pipeline_rules(mut g, depth, mut ctx)
     }
     apply_chain_rules(mut groups)
 
@@ -985,7 +1249,9 @@ pub fn analyze(command: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
     let nested: Vec<AnalysisResult> = []
     let text = strip_comments(command)
     text = extract_heredocs(text, depth, mut ctx, mut nested)
+    text = join_continuations(text)
     text = extract_substitutions(text, depth, mut ctx, mut nested)
+    text = normalize_words(text, mut ctx)
     for r in move nested {
         if r.info.network { ctx.net_subst = true }
         if r.info.secret { ctx.secret_subst = true }

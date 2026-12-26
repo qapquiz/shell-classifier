@@ -369,6 +369,12 @@ priv fn shlex_quote_into(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('\'')
 }
 
+priv fn shlex_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    shlex_quote_into(mut out, s)
+    out.into_str_lossy()
+}
+
 priv fn shlex_join(words: [str]) -> str {
     if words.len() == 0 { return "" }
     let cap: u64 = 0
@@ -464,6 +470,25 @@ priv fn slice_contains_str(xs: [str], target: str) -> bool {
         if x == target { return true }
     }
     false
+}
+
+priv fn parse_assign(w: str) -> Option<(str, str)> {
+    // ^([A-Za-z_][A-Za-z0-9_]*)(\+)?=(.*)$
+    let b: [u8] = w
+    let n: u64 = b.len()
+    if n < 2 { return .None }
+    if !(is_ascii_alpha(b[0]) || b[0] == '_') { return .None }
+    let i: u64 = 1
+    while i < n && (is_ascii_alnum(b[i]) || b[i] == '_') {
+        i += 1
+    }
+    if i < n && b[i] == '=' {
+        return .Some((slice_str(w, 0, i), slice_str(w, i + 1, n)))
+    }
+    if i + 1 < n && b[i] == '+' && b[i + 1] == '=' {
+        return .Some((slice_str(w, 0, i), slice_str(w, i + 2, n)))
+    }
+    .None
 }
 
 priv fn is_assign_var(w: str) -> Option<str> {

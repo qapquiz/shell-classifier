@@ -1884,7 +1884,7 @@ priv fn has_rule(cmd: str) -> bool {
     }
     if lookup_simple(cmd) is .Some(_) { return true }
     match cmd {
-        "rm" | "unlink" | "chmod" | "chown" | "chgrp" | "mv" | "cp" | "ln" | "install" | "tee" | "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" | "shred" | "truncate" | "find" | "curl" | "wget" | "wget2" | "fetch" | "aria2c" | "http" | "https" | "xh" | "yt-dlp" | "youtube-dl" | "ytdlp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" | "scp" | "rsync" | "sftp" | "source" | "." | "export" | "unset" | "set" | "shopt" | "history" | "declare" | "typeset" | "echo" | "printf" | "printenv" | "kill" | "pkill" | "systemctl" | "loginctl" | "crontab" | "tar" | "unzip" | "7z" | "7za" | "7zr" | "git" | "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" | "kubectl" | "oc" | "helm" | "terraform" | "tofu" | "terragrunt" | "vagrant" | "aws" | "gcloud" | "az" | "rclone" | "gh" | "glab" | "pip" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "gem" | "rustup" | "dotnet" | "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" | "uv" | "pipx" | "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" | "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" | "dpkg" | "rpm" | "emerge" | "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" | "guix" | "conda" | "mamba" | "micromamba" | "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" | "svc" | "chkconfig" | "update-rc.d" | "rc-update" | "nginx" | "httpd" | "apachectl" | "caddy" | "rndc" | "mount" | "umount" | "fsck" | "e2fsck" | "xfs_repair" | "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" | "wipefs" | "nvme" | "hdparm" | "fio" | "badblocks" | "cryptsetup" | "mdadm" | "zfs" | "zpool" | "btrfs" | "dmsetup" | "partx" | "kpartx" | "multipath" | "mpathconf" | "iscsiadm" | "xfs_db" | "debugfs" | "blockdev" | "tune2fs" | "sdparm" | "qemu-img" | "ip" | "bridge" | "tc" | "ifconfig" | "iwconfig" | "iwpriv" | "ethtool" | "iw" | "brctl" | "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" | "sysctl" | "hostname" | "hostnamectl" | "wg" | "wg-quick" | "networkctl" | "resolvectl" | "wpa_cli" | "chronyc" | "netplan" | "ifdown" | "ssh-keygen" | "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" | "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" | "auditctl" | "dmesg" | "journalctl" | "logrotate" | "bleachbit" | "update-alternatives" | "date" | "hwclock" | "setfacl" | "setfattr" | "trust" | "certutil" | "certbot" | "acme.sh" | "softwareupdate" | "mas" | "installer" | "virt-customize" | "ansible-vault" | "timeshift" | "borg" | "restic" | "sed" | "awk" | "gawk" | "mawk" | "nawk" | "rabbitmqctl" | "kafka-acls" | "kafka-features" | "stress" | "stress-ng" | "cpuburn" | "stressapptest" | "xfs_" | "tmux" | "screen" | "fuser" | "pacman-key" | "makepkg" | "openvpn" | "route" | "xhost" | "chattr" | "nmcli" | "lftp" | "alias" | "diskutil" | "csrutil" | "spctl" | "osascript" | "tmutil" | "defaults" | "nvram" | "dscl" | "pfctl" | "networksetup" | "ngrok" | "cloudflared" | "bore" | "localtunnel" | "lt" | "chisel" | "frpc" | "frps" | "rathole" | "tailscale" | "claude" | "codex" => true,
+        "rm" | "unlink" | "chmod" | "chown" | "chgrp" | "mv" | "cp" | "ln" | "install" | "tee" | "dd" | "ddrescue" | "dc3dd" | "dcfldd" | "sg_dd" | "sdd" | "dd_rescue" | "shred" | "truncate" | "find" | "curl" | "wget" | "wget2" | "fetch" | "aria2c" | "http" | "https" | "xh" | "yt-dlp" | "youtube-dl" | "ytdlp" | "nc" | "ncat" | "netcat" | "socat" | "telnet" | "scp" | "rsync" | "sftp" | "source" | "." | "export" | "trap" | "zip" | "vim" | "vi" | "nvim" | "view" | "vimdiff" | "ex" | "gvim" | "unset" | "set" | "shopt" | "history" | "declare" | "typeset" | "echo" | "printf" | "printenv" | "kill" | "pkill" | "init" | "telinit" | "systemctl" | "loginctl" | "crontab" | "tar" | "unzip" | "7z" | "7za" | "7zr" | "git" | "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" | "kubectl" | "oc" | "helm" | "terraform" | "tofu" | "terragrunt" | "vagrant" | "aws" | "gcloud" | "az" | "rclone" | "gh" | "glab" | "pip" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "gem" | "rustup" | "dotnet" | "cargo" | "twine" | "composer" | "poetry" | "pdm" | "hatch" | "rye" | "uv" | "pipx" | "mix" | "rails" | "rake" | "prisma" | "alembic" | "knex" | "typeorm" | "sequelize" | "pacman" | "yay" | "paru" | "pikaur" | "trizen" | "aurman" | "dpkg" | "rpm" | "emerge" | "nix-env" | "nixos-rebuild" | "nix-channel" | "nix-collect-garbage" | "nix" | "nix-store" | "nix-copy-closure" | "guix" | "conda" | "mamba" | "micromamba" | "service" | "supervisorctl" | "pm2" | "forever" | "sv" | "initctl" | "launchctl" | "rc-service" | "rcctl" | "svcadm" | "svc" | "chkconfig" | "update-rc.d" | "rc-update" | "nginx" | "httpd" | "apachectl" | "caddy" | "rndc" | "mount" | "umount" | "fsck" | "e2fsck" | "xfs_repair" | "fdisk" | "sfdisk" | "gdisk" | "sgdisk" | "cgdisk" | "parted" | "wipefs" | "nvme" | "hdparm" | "fio" | "badblocks" | "cryptsetup" | "mdadm" | "zfs" | "zpool" | "btrfs" | "dmsetup" | "partx" | "kpartx" | "multipath" | "mpathconf" | "iscsiadm" | "xfs_db" | "debugfs" | "blockdev" | "tune2fs" | "sdparm" | "qemu-img" | "ip" | "bridge" | "tc" | "ifconfig" | "iwconfig" | "iwpriv" | "ethtool" | "iw" | "brctl" | "iptables" | "ip6tables" | "ebtables" | "arptables" | "nft" | "ufw" | "firewall-cmd" | "ipset" | "conntrack" | "shorewall" | "shorewall6" | "sysctl" | "hostname" | "hostnamectl" | "wg" | "wg-quick" | "networkctl" | "resolvectl" | "wpa_cli" | "chronyc" | "netplan" | "ifdown" | "ssh-keygen" | "efibootmgr" | "bootctl" | "mokutil" | "sbctl" | "dkms" | "kubeadm" | "setenforce" | "setsebool" | "semanage" | "aa-complain" | "aa-enforce" | "apparmor_parser" | "auditctl" | "dmesg" | "journalctl" | "logrotate" | "bleachbit" | "update-alternatives" | "date" | "hwclock" | "setfacl" | "setfattr" | "trust" | "certutil" | "certbot" | "acme.sh" | "softwareupdate" | "mas" | "installer" | "virt-customize" | "ansible-vault" | "timeshift" | "borg" | "restic" | "sed" | "awk" | "gawk" | "mawk" | "nawk" | "rabbitmqctl" | "kafka-acls" | "kafka-features" | "stress" | "stress-ng" | "cpuburn" | "stressapptest" | "xfs_" | "xfs_info" | "xfs_logprint" | "xfs_ncheck" | "xfs_bmap" | "xfs_estimate" | "tmux" | "screen" | "fuser" | "pacman-key" | "makepkg" | "openvpn" | "route" | "xhost" | "chattr" | "nmcli" | "lftp" | "alias" | "diskutil" | "csrutil" | "spctl" | "osascript" | "tmutil" | "defaults" | "nvram" | "dscl" | "pfctl" | "networksetup" | "ngrok" | "cloudflared" | "bore" | "localtunnel" | "lt" | "chisel" | "frpc" | "frps" | "rathole" | "tailscale" | "claude" | "codex" => true,
         _ => false,
     }
 }
@@ -1911,12 +1911,15 @@ priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut c
         "yt-dlp" | "youtube-dl" | "ytdlp" => rule_ytdlp(mut seg),
         "nc" | "ncat" | "netcat" | "socat" => rule_netcat(args, mut seg),
         "telnet" => rule_telnet(mut seg),
-        "scp" => rule_scp(args, mut seg),
-        "rsync" => rule_rsync(args, mut seg),
-        "sftp" => rule_sftp(args, mut seg),
+        "scp" => rule_scp(args, mut seg, depth, mut ctx, mut extras),
+        "rsync" => rule_rsync(args, mut seg, depth, mut ctx, mut extras),
+        "sftp" => rule_sftp(args, mut seg, depth, mut ctx, mut extras),
         "lftp" => rule_lftp(args, mut seg),
         "source" | "." => rule_source(args, mut seg, ctx),
         "export" => rule_export(args, mut seg),
+        "trap" => rule_trap(args, mut seg, depth, mut ctx, mut extras),
+        "zip" => rule_zip(args, mut seg, depth, mut ctx, mut extras),
+        "vim" | "vi" | "nvim" | "view" | "vimdiff" | "ex" | "gvim" => rule_vim(args, mut seg, depth, mut ctx, mut extras),
         "unset" => rule_unset(args),
         "set" => rule_set(args, mut seg),
         "shopt" => rule_shopt(args),
@@ -1926,10 +1929,11 @@ priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut c
         "printenv" => rule_printenv(mut seg),
         "kill" => rule_kill(args),
         "pkill" => rule_pkill(args),
+        "init" | "telinit" => rule_init(args),
         "systemctl" => rule_systemctl(args),
         "loginctl" => rule_loginctl(args),
         "crontab" => rule_crontab(args),
-        "tar" => rule_tar(args, mut seg),
+        "tar" => rule_tar(args, mut seg, depth, mut ctx, mut extras),
         "unzip" => rule_unzip(args),
         "7z" | "7za" | "7zr" => rule_7z(args, cmd),
         "git" => rule_git(args, mut seg, depth, mut ctx, mut extras),
@@ -2039,12 +2043,13 @@ priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut c
         "virt-customize" => rule_bare_metal(args, "virt-customize"),
         "ansible-vault" => rule_ansible_vault(args),
         "timeshift" | "borg" | "restic" => rule_backup(args, mut seg, cmd),
-        "sed" => rule_sed(args, mut seg),
+        "sed" => rule_sed(args, mut seg, depth, mut ctx, mut extras),
         "awk" | "gawk" | "mawk" | "nawk" => rule_awk(args, mut seg, depth, mut ctx, mut extras),
         "rabbitmqctl" => rule_rabbitmq(args),
         "kafka-acls" | "kafka-features" => rule_kafka_acls(args),
         "stress" | "stress-ng" | "cpuburn" | "stressapptest" => (.Review, ["$cmd exhausts system resources"]),
         "xfs_" => (.Review, ["xfs tooling modifies filesystem state"]),
+        "xfs_info" | "xfs_logprint" | "xfs_ncheck" | "xfs_bmap" | "xfs_estimate" => (.NotFlagged, []),
         "tmux" => rule_multiplexer(args, mut seg, depth, mut ctx, mut extras, "tmux"),
         "screen" => rule_multiplexer(args, mut seg, depth, mut ctx, mut extras, "screen"),
         "fuser" => rule_fuser(args),
@@ -2070,7 +2075,7 @@ priv fn dispatch_rule(cmd: str, args: [str], mut seg: Segment, depth: u64, mut c
         "claude" | "codex" => rule_agent_cli(args, cmd),
         _ => {
             if is_cloud_cmd(cmd) { return rule_cloud(args, mut seg, depth, mut ctx, mut extras, cmd) }
-            if is_db_client(cmd) { return rule_db(args, mut seg, cmd) }
+            if is_db_client(cmd) { return rule_db(args, mut seg, depth, mut ctx, mut extras, cmd) }
             if is_secret_cli_cmd(cmd) { return rule_secret_cli(args, mut seg, cmd) }
             if is_pkg_sub_cmd(cmd) { return rule_pkg_sub(args, cmd) }
             if is_subcmd_cmd(cmd) { return rule_subcmd(args, cmd) }
