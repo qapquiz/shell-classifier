@@ -340,17 +340,25 @@ priv fn docker_run_long_kind(name: str) -> u8 {
     }
 }
 
+priv fn is_container_socket_mount(src: str) -> bool {
+    let p = norm(src)
+    let b: [u8] = p
+    bytes_ends_with(b, "/docker.sock") || bytes_ends_with(b, "/containerd.sock") || bytes_ends_with(b, "/podman.sock") || bytes_ends_with(b, "/crio.sock") || p == "/var/run/docker.sock" || p == "/run/docker.sock"
+}
+
 priv fn is_system_mount(src: str) -> bool {
-    match src {
-        "" | "/" | "/etc" | "/root" | "/home" | "/proc" | "/sys" | "/dev" | "/var/run" | "/var/lib/docker" | "~" | r"$HOME" | r"${HOME}" | "/boot" | "/usr" | "/bin" | "/sbin" | "/lib" => return true,
+    let p = norm(src)
+    match p {
+        "" | "/" | "/etc" | "/root" | "/home" | "/proc" | "/sys" | "/dev" | "/var/run" | "/run" | "/var/lib/docker" | "~" | r"$HOME" | r"${HOME}" | "/boot" | "/usr" | "/bin" | "/sbin" | "/lib" => return true,
         _ => (),
     }
-    let b: [u8] = src
+    let b: [u8] = p
     bytes_starts_with(b, "/etc/") || bytes_starts_with(b, "/root/") || bytes_starts_with(b, "/home/") || bytes_starts_with(b, "/proc/") || bytes_starts_with(b, "/sys/") || bytes_starts_with(b, "/boot/") || bytes_starts_with(b, "/var/lib/docker")
 }
 
 priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, sargs: [str]) {
     let danger: Vec<str> = []
+    let has_socket_mount: bool = false
     let pos: Vec<str> = []
     let mounts: Vec<str> = []
     let i: u64 = 0
@@ -368,17 +376,6 @@ priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ct
             if kind == 0u8 {
                 if name == "--privileged" {
                     danger.push("runs a privileged container")
-                } else if (bytes_starts_with(name, "--pid") || bytes_starts_with(name, "--ipc") || bytes_starts_with(name, "--network") || bytes_starts_with(name, "--net") || bytes_starts_with(name, "--userns") || bytes_starts_with(name, "--uts")) && has_eq && bytes_starts_with(val, "host") {
-                    danger.push("shares host namespaces")
-                } else if name == "--device" && !has_eq && i + 1 < n && (bytes_starts_with(sargs[i + 1], "/dev/") || sargs[i + 1] == "*") {
-                    danger.push("passes host devices into the container")
-                    i += 1
-                } else if bytes_starts_with(ab, "--device=/dev") || bytes_starts_with(ab, "--device=/") {
-                    danger.push("passes host devices into the container")
-                } else if bytes_starts_with(name, "--cap-add") {
-                    if bytes_contains_str(ab, "SYS_ADMIN") || bytes_contains_str(ab, "NET_ADMIN") || bytes_contains_str(ab, "SYS_PTRACE") || bytes_contains_str(ab, "SYS_MODULE") || bytes_contains_str(ab, "SYS_RAWIO") || bytes_contains_str(ab, "DAC_READ_SEARCH") || bytes_contains_str(ab, "=ALL") {
-                        danger.push("adds powerful capabilities")
-                    }
                 }
                 i += 1
                 continue
@@ -391,7 +388,28 @@ priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ct
                 i += 2
                 nv
             }
-            if kind == 2u8 { mounts.push(move v) }
+            let vb: [u8] = v
+            if kind == 2u8 {
+                mounts.push(move v)
+            } else if name == "--pid" || name == "--ipc" || name == "--network" || name == "--net" || name == "--userns" || name == "--uts" {
+                if v == "host" || bytes_starts_with(vb, "host:") {
+                    danger.push("shares host namespaces")
+                }
+            } else if name == "--device" {
+                if bytes_starts_with(vb, "/dev/") || bytes_starts_with(vb, "/") || v == "*" {
+                    danger.push("passes host devices into the container")
+                }
+            } else if name == "--cap-add" {
+                let vu = to_upper_ascii(v)
+                if vu == "SYS_ADMIN" || vu == "NET_ADMIN" || vu == "SYS_PTRACE" || vu == "SYS_MODULE" || vu == "SYS_RAWIO" || vu == "DAC_READ_SEARCH" || vu == "ALL" {
+                    danger.push("adds powerful capabilities")
+                }
+            } else if name == "--security-opt" {
+                let vl = to_lower_ascii(v)
+                if vl == "apparmor=unconfined" || vl == "seccomp=unconfined" || vl == "label=disable" || vl == "apparmor:unconfined" || vl == "seccomp:unconfined" {
+                    danger.push("disables container security confinement ($v)")
+                }
+            }
             continue
         }
         if ab.len() > 1 && ab[0] == '-' {
@@ -434,14 +452,14 @@ priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ct
         } else {
             mval.clone()
         }
-        if src.len() > 0 && is_system_mount(src.trim()) {
-            danger.push("mounts a system directory into the container")
-        }
-    }
-    for a in sargs {
-        let ab: [u8] = a
-        if bytes_contains_str(ab, "--cap-add=SYS_ADMIN") || bytes_contains_str(ab, "--cap-add=NET_ADMIN") || bytes_contains_str(ab, "--cap-add=SYS_PTRACE") || bytes_contains_str(ab, "--cap-add=ALL") || bytes_contains_str(ab, "--cap-add=SYS_MODULE") || bytes_contains_str(ab, "--cap-add=SYS_RAWIO") {
-            danger.push("adds powerful capabilities")
+        let trimmed = src.trim()
+        if trimmed.len() > 0 {
+            if is_container_socket_mount(trimmed) {
+                has_socket_mount = true
+                danger.push("mounts host container runtime socket ($trimmed)")
+            } else if is_system_mount(trimmed) {
+                danger.push("mounts a system directory into the container")
+            }
         }
     }
     if danger.len() > 0 {
@@ -452,7 +470,7 @@ priv fn docker_run_inner(mut acc: Acc, mut seg: Segment, depth: u64, mut ctx: Ct
             if d == "runs a privileged container" { has_priv = true }
             if !vec_contains_str(uniq, d) { uniq.push(d.clone()) }
         }
-        let sev: Verdict = if has_priv && danger.len() > 1 { .Risky } else { .Review }
+        let sev: Verdict = if has_socket_mount || (has_priv && uniq.len() > 1) { .Risky } else { .Review }
         let msg = "docker run: ${join_slice(uniq.view_of(), ", ")}"
         acc_add(mut acc, sev, msg)
     }
@@ -532,7 +550,7 @@ priv fn is_kubectl_sub(s: str) -> bool {
     }
 }
 
-priv fn rule_kubectl(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) {
+priv fn rule_kubectl(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>, cmd: str) -> (Verdict, Vec<str>) {
     let (rest0, _) = split_opts(args, ["--kubeconfig", "--context", "--namespace", "-n", "--server", "-s", "--token", "--as", "--as-group", "--as-uid", "--user", "--cluster", "--certificate-authority", "--client-certificate", "--client-key", "--request-timeout", "--tls-server-name", "--cache-dir", "--username", "--password", "--profile", "--profile-output", "-v", "--v", "--vmodule", "--log-dir", "--log-file", "--log-file-max-size", "--log-flush-frequency", "--stderrthreshold", "--kuberc"])
     let sub_idx: u64 = 0
     for k in 0..rest0.len() {
@@ -555,7 +573,24 @@ priv fn rule_kubectl(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<s
         }
         return (.Review, ["$cmd delete removes Kubernetes resources"])
     }
-    if sub == "exec" { return (.Review, ["opens a shell in a pod"]) }
+    if sub == "exec" {
+        for k in 0..sargs.len() {
+            if sargs[k] == "--" && k + 1 < sargs.len() {
+                let inner_cmd = shlex_join(sargs.view_of()[(k + 1)..sargs.len()])
+                run_nested(mut seg, mut extras, inner_cmd, depth, mut ctx, "$cmd exec: ", "opens a shell in a pod")
+                return (.Review, ["opens a shell in a pod"])
+            }
+        }
+        return (.Review, ["opens a shell in a pod"])
+    }
+    if sub == "run" || sub == "debug" || sub == "create" || sub == "apply" {
+        for a in sargs {
+            let ab: [u8] = a
+            if bytes_contains_ci(ab, "hostpid") || bytes_contains_ci(ab, "hostnetwork") || bytes_contains_ci(ab, "hostipc") || bytes_contains_ci(ab, "hostpath") || bytes_contains_ci(ab, "\"privileged\":true") || bytes_contains_ci(ab, "\"privileged\": true") {
+                return (.Risky, ["$cmd $sub requests privileged or host-namespace pod access"])
+            }
+        }
+    }
     if sub == "rollout" {
         if sargs.len() > 0 {
             let s0 = sargs[0]
@@ -1076,21 +1111,30 @@ priv fn rule_gh(args: [str], mut seg: Segment, cmd: str) -> (Verdict, Vec<str>) 
         acc_add(mut acc, .Review, "prints an authentication token")
     } else if sub == "auth" && sub2 == "logout" {
         acc_add(mut acc, .Review, "logs out of GitHub CLI")
+    } else if sub == "auth" && sub2 == "setup-git" {
+        acc_add(mut acc, .Review, "modifies git credential helper configuration (gh auth setup-git)")
     } else if sub == "pr" && sub2 == "merge" {
         acc_add(mut acc, .Review, "merges a pull request")
     } else if sub == "workflow" && (sub2 == "run" || sub2 == "disable") {
         acc_add(mut acc, .Review, "gh workflow $sub2 triggers or disables GitHub Actions")
-    } else if sub == "variable" && sub2 == "delete" {
-        acc_add(mut acc, .Review, "deletes repository variables")
+    } else if sub == "variable" && (sub2 == "delete" || sub2 == "set") {
+        acc_add(mut acc, .Review, "modifies repository variables (gh variable $sub2)")
     } else if sub == "secret" {
         if sub2 == "list" || sub2 == "get" {
             seg.info.secret = true
             acc_add(mut acc, .Review, "gh secret $sub2")
-        } else if sub2 == "delete" || sub2 == "remove" {
-            acc_add(mut acc, .Review, "deletes repository secrets")
+        } else if sub2 == "delete" || sub2 == "remove" || sub2 == "set" {
+            acc_add(mut acc, .Review, "modifies repository secrets (gh secret $sub2)")
         }
     } else if sub == "repo" && sub2 == "delete" {
         acc_add(mut acc, .Risky, "deletes a GitHub repository")
+    } else if sub == "repo" && sub2 == "edit" {
+        let vis = to_lower_ascii(opt_value(args, ["--visibility"]) ?? "")
+        if vis == "public" {
+            acc_add(mut acc, .Risky, "changes GitHub repository visibility to public")
+        } else if vis.len() > 0 {
+            acc_add(mut acc, .Review, "changes GitHub repository visibility ($vis)")
+        }
     } else if sub == "release" && (sub2 == "delete" || (sub2 == "upload" && slice_contains_str(args, "--clobber"))) {
         acc_add(mut acc, .Review, "gh release $sub2")
     } else if sub == "gist" && sub2 == "delete" {

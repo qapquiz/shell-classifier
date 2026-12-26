@@ -142,13 +142,6 @@ priv fn is_no_sniff(cmd: str) -> bool {
     }
 }
 
-priv fn is_auth_opt(a: str) -> bool {
-    match a {
-        "-H" | "--header" | "-u" | "--user" | "--oauth2-bearer" | "--proxy-user" | "--http-password" | "--password" | "--token" | "-t" => true,
-        _ => false,
-    }
-}
-
 priv fn is_device_content_cmd(cmd: str) -> bool {
     match cmd {
         "cat" | "cp" | "mv" | "ln" | "dd" | "tee" | "tar" | "gzip" | "gunzip" | "zcat" | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" | "lz4" | "unzip" | "zip" | "7z" | "split" | "csplit" | "truncate" | "shred" | "sort" | "head" | "tail" | "wc" | "od" | "hexdump" | "xxd" | "strings" | "base64" | "openssl" | "gpg" | "chmod" | "chown" | "chgrp" | "rm" | "rmdir" | "unlink" | "touch" | "install" | "rsync" | "scp" | "sftp" | "awk" | "gawk" | "sed" | "cut" | "tr" | "less" | "more" | "vi" | "vim" | "nano" | "emacs" | "file" | "sha256sum" | "md5sum" | "sha1sum" | "cmp" | "diff" | "patch" | "ddrescue" | "dc3dd" | "conv" | "cpio" | "uudecode" | "python" | "perl" | "node" | "ruby" | "php" | "lua" | "iconv" | "rev" | "tac" | "nl" | "uniq" | "fold" | "fmt" | "pr" | "shuf" | "bzcat" | "lzma" | "lzop" | "lz4cat" | "zstdcat" | "xzcat" | "base32" | "basenc" | "ascii85" | "uuencode" | "crc32" | "b2sum" | "cksum" | "sum" | "pv" | "buffer" | "fio" | "iozone" | "bonnie++" | "mcopy" | "sg_dd" | "sdd" | "dd_rescue" => true,

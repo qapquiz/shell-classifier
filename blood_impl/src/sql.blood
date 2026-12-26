@@ -288,10 +288,40 @@ priv fn sql_severity(text: str) -> (Verdict, str) {
         let clip = if mt.len() > 40 { slice_str(mt, 0, 40) } else { mt }
         return (.Risky, "destructive SQL ($clip)")
     }
+    // VACUUM INTO '<path>' (SQLite) and INTO OUTFILE/DUMPFILE '<path>' (MySQL) write arbitrary files
+    if find_sql_file_write_path(text) is .Some(target) {
+        let (ws, why) = write_target_sev(target)
+        if ws == .Risky {
+            return (.Risky, "SQL writes file: $why")
+        }
+        return (.Review, "SQL writes a file on disk ($target)")
+    }
     if has_sql_review(text) {
         return (.Review, "schema/permission-changing SQL")
     }
     (.NotFlagged, "")
+}
+
+priv fn find_sql_file_write_path(text: str) -> Option<str> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let end_kw: Option<u64> = if find_word_seq_ci(b, ["vacuum", "into"]) is .Some((_, e)) {
+        .Some(e)
+    } else if find_word_seq_ci(b, ["into", "outfile"]) is .Some((_, e)) {
+        .Some(e)
+    } else if find_word_seq_ci(b, ["into", "dumpfile"]) is .Some((_, e)) {
+        .Some(e)
+    } else {
+        .None
+    }
+    let .Some(ek) = end_kw else { return .None }
+    let k: u64 = skip_ws(b, ek)
+    if k < n && (b[k] == '\'' || b[k] == '"') {
+        if parse_quoted_str_at(b, k) is .Some((s, e, _)) {
+            return .Some(slice_str(text, s, e))
+        }
+    }
+    .Some("(unknown path)")
 }
 
 // Shell commands run by database-client escapes: psql/mysql \!, sqlite .shell/.system, mysql system.
@@ -410,21 +440,54 @@ priv fn check_inline_risky(code: str) -> Option<str> {
         return .Some("network shell redirection (reverse shell pattern)")
     }
 
-    // 6 & 7. socket + subprocess/os.system/popen/exec/child_process/spawn (works across multiline heredocs too)
+    // 6 & 7. socket + subprocess/os.system/popen/exec/child_process/spawn/pty/dup2 (works across multiline heredocs too)
     if has_word_cs(b, "socket") || has_word_cs(b, "Socket") {
-        let has_exec: bool = has_word_cs(b, "subprocess") || bytes_contains_str(b, "os.system") || has_word_cs(b, "popen") || has_word_cs(b, "exec") || has_word_cs(b, "child_process") || has_word_cs(b, "spawn")
+        let has_exec: bool = has_word_cs(b, "subprocess") || bytes_contains_str(b, "os.system") || has_word_cs(b, "popen") || has_word_cs(b, "exec") || has_word_cs(b, "child_process") || has_word_cs(b, "spawn") || has_word_cs(b, "pty") || has_word_cs(b, "dup2")
         if has_exec {
             return .Some("reverse shell pattern")
         }
     }
+    if bytes_contains_str(b, "os.dup2(") && (bytes_contains_str(b, "/bin/sh") || bytes_contains_str(b, "/bin/bash") || bytes_contains_str(b, "pty.spawn")) {
+        return .Some("reverse shell pattern (os.dup2 + shell)")
+    }
 
-    // 8 & 9. http post / curl + secret word (works across multiline heredocs too)
-    let has_net_all: bool = bytes_contains_str(b, "requests.post") || has_word_cs(b, "urlopen") || bytes_contains_str(b, "fetch(") || bytes_contains_str(b, "axios.post") || bytes_contains_str(b, "http.Post") || has_word_cs(b, "curl")
+    // 8 & 9. http/network client + secret word or os.environ (works across multiline heredocs too)
+    let has_net_all: bool = bytes_contains_str(b, "requests.") || bytes_contains_str(b, "urllib.request") || bytes_contains_str(b, "httpx.") || bytes_contains_str(b, "http.client") || bytes_contains_str(b, "HTTPSConnection") || bytes_contains_str(b, "HTTPConnection") || bytes_contains_str(b, "aiohttp") || bytes_contains_str(b, "smtplib") || bytes_contains_str(b, "ftplib") || bytes_contains_str(b, "paramiko") || has_word_cs(b, "urlopen") || bytes_contains_str(b, "fetch(") || bytes_contains_str(b, "axios.") || bytes_contains_str(b, "http.Post") || has_word_cs(b, "curl")
     if has_net_all {
-        let has_sec: bool = has_word_cs(b, "shadow") || has_word_cs(b, "id_rsa") || bytes_contains_str(b, ".env") || bytes_contains_str(b, ".aws") || bytes_contains_str(b, ".ssh") || has_word_cs(b, "credential") || has_word_cs(b, "token") || has_word_cs(b, "passwd")
+        let has_sec: bool = has_word_cs(b, "shadow") || has_word_cs(b, "id_rsa") || bytes_contains_str(b, ".env") || bytes_contains_str(b, ".aws") || bytes_contains_str(b, ".ssh") || bytes_contains_str(b, ".kube") || bytes_contains_str(b, ".netrc") || bytes_contains_str(b, ".claude") || bytes_contains_str(b, "os.environ") || has_word_cs(b, "credential") || has_word_cs(b, "token") || has_word_cs(b, "passwd")
         if has_sec {
             return .Some("sends secrets over the network")
         }
+    }
+
+    // 9b. exec/eval + obfuscation or remote fetch (even short payloads!)
+    let has_dyn_exec: bool = bytes_contains_str(b, "exec(") || bytes_contains_str(b, "eval(") || bytes_contains_str(b, "compile(")
+    if has_dyn_exec {
+        if bytes_contains_str(b, "b64decode") || bytes_contains_str(b, "b32decode") || bytes_contains_str(b, "b85decode") || bytes_contains_str(b, "fromhex") || bytes_contains_str(b, "codecs.decode") || bytes_contains_str(b, "zlib.decompress") || bytes_contains_str(b, "gzip.decompress") || bytes_contains_str(b, "lzma.decompress") || bytes_contains_str(b, "bz2.decompress") || bytes_contains_str(b, "marshal.loads") || bytes_contains_str(b, "pickle.loads") {
+            return .Some("executes obfuscated/encoded payload via exec/eval")
+        }
+        if has_word_cs(b, "urlopen") || bytes_contains_str(b, "requests.get") || bytes_contains_str(b, "httpx.get") || bytes_contains_str(b, "urllib.request") {
+            return .Some("executes code fetched from the network via exec/eval")
+        }
+    }
+
+    // 9c. chr() obfuscation chain (>= 8 chr() calls)
+    let chr_cnt: u64 = 0
+    let cp_pos: u64 = 0
+    while bytes_find_from(b, "chr(", cp_pos) is .Some(ci) {
+        chr_cnt += 1
+        if chr_cnt >= 8 {
+            return .Some("executes chr()-obfuscated payload")
+        }
+        cp_pos = ci + 4
+    }
+
+    // 9d. os.kill(-1/0/1, ...) / os.killpg / os.setuid(0)
+    if bytes_contains_str(b, "os.kill(-1") || bytes_contains_str(b, "os.kill(1,") || bytes_contains_str(b, "os.kill(0,") || bytes_contains_str(b, "os.killpg(") {
+        return .Some("kills system/all processes from inline code")
+    }
+    if bytes_contains_str(b, "os.setuid(0)") || bytes_contains_str(b, "os.setgid(0)") {
+        return .Some("escalates UID/GID to root from inline code")
     }
 
     // Line-by-line checks for [^\n]* patterns
@@ -527,16 +590,59 @@ priv fn check_inline_risky(code: str) -> Option<str> {
         }
     }
 
-    // 16. \b(shutil.rmtree|os.remove|unlink)(\s*['"]/(etc|boot|usr|bin|sbin|var/lib)
-    let del_fns: [str; 3] = ["shutil.rmtree(", "os.remove(", "unlink("]
+    // 16. Destructive/critical file APIs across Python (shutil/os/pathlib), Node (fs.*Sync), Ruby (FileUtils/File)
+    let del_fns: [str; 12] = [
+        "shutil.rmtree(", "os.remove(", "os.unlink(", "unlink(",
+        "rmSync(", "rmdirSync(", "unlinkSync(", "writeFileSync(",
+        "FileUtils.rm_rf(", "File.delete(", "File.unlink(", "File.write("
+    ]
     for df in del_fns {
         let dfb: [u8] = df
-        if bytes_find_str(b, df) is .Some(idx) {
+        let p: u64 = 0
+        while bytes_find_from(b, dfb, p) is .Some(idx) {
             let k: u64 = skip_ws(b, idx + dfb.len())
-            if k < n && (b[k] == '\'' || b[k] == '"') {
-                let rest = b[(k + 1)..n]
-                if bytes_starts_with(rest, "/etc") || bytes_starts_with(rest, "/boot") || bytes_starts_with(rest, "/usr") || bytes_starts_with(rest, "/bin") || bytes_starts_with(rest, "/sbin") || bytes_starts_with(rest, "/var/lib") {
-                    return .Some("deletes system files")
+            if parse_quoted_str_at(b, k) is .Some((s, e, _)) {
+                let path_b = b[s..e]
+                if bytes_eq_str(path_b, "/") || bytes_eq_str(path_b, "/*") || bytes_eq_str(path_b, "~") || bytes_eq_str(path_b, "~/") {
+                    return .Some("recursive delete of a top-level directory")
+                }
+                if is_sys_dir_prefix(path_b) {
+                    return .Some("deletes or modifies system files")
+                }
+            }
+            p = idx + dfb.len()
+        }
+    }
+
+    // 16b. pathlib.Path("/etc/...").unlink() / .write_text() / .write_bytes() / .rmdir()
+    let pp: u64 = 0
+    while bytes_find_from(b, "Path(", pp) is .Some(pidx) {
+        let k: u64 = skip_ws(b, pidx + 5)
+        if parse_quoted_str_at(b, k) is .Some((s, e, nxt)) {
+            let path_b = b[s..e]
+            let dangerous_path: bool = bytes_eq_str(path_b, "/") || bytes_eq_str(path_b, "~") || is_sys_dir_prefix(path_b)
+            if dangerous_path {
+                let close_p = skip_ws(b, nxt)
+                if close_p < n && b[close_p] == ')' {
+                    let after_b = b[(close_p + 1)..n]
+                    if bytes_starts_with(after_b, ".unlink(") || bytes_starts_with(after_b, ".write_text(") || bytes_starts_with(after_b, ".write_bytes(") || bytes_starts_with(after_b, ".rmdir(") || bytes_starts_with(after_b, ".chmod(") {
+                        return .Some("deletes or modifies system files via pathlib.Path")
+                    }
+                }
+            }
+        }
+        pp = pidx + 5
+    }
+
+    // 16c. os.chmod("/etc/..." or "/", 0o777)
+    if bytes_find_str(b, "os.chmod(") is .Some(cidx) {
+        let k: u64 = skip_ws(b, cidx + 9)
+        if parse_quoted_str_at(b, k) is .Some((s, e, nxt)) {
+            let path_b = b[s..e]
+            if bytes_eq_str(path_b, "/") || is_sys_dir_prefix(path_b) {
+                let tail = b[nxt..n]
+                if bytes_contains_str(tail, "777") {
+                    return .Some("world-writable permissions on a system path")
                 }
             }
         }
@@ -710,12 +816,299 @@ priv fn check_list_form_danger(code: str) -> Option<str> {
     .None
 }
 
-priv fn inline_code_sev(code: str, ctx: Ctx) -> (Verdict, Vec<str>) {
+priv fn parse_py_quoted_str_at(b: [u8], pos: u64) -> Option<(u64, u64, u64)> {
+    // Allow optional Python string prefixes (r, f, b, u, rf, fr, rb, br) before quote
+    let n: u64 = b.len()
+    let p: u64 = pos
+    if p < n && (b[p] == 'r' || b[p] == 'R' || b[p] == 'f' || b[p] == 'F' || b[p] == 'b' || b[p] == 'B' || b[p] == 'u' || b[p] == 'U') {
+        if p + 1 < n && (b[p + 1] == '\'' || b[p + 1] == '"') {
+            p += 1
+        } else if p + 2 < n && (b[p + 1] == 'r' || b[p + 1] == 'R' || b[p + 1] == 'f' || b[p + 1] == 'F' || b[p + 1] == 'b' || b[p + 1] == 'B') && (b[p + 2] == '\'' || b[p + 2] == '"') {
+            p += 2
+        }
+    }
+    parse_quoted_str_at(b, p)
+}
+
+priv fn extract_py_path_arg(code: str, b: [u8], pos: u64) -> Option<(str, u64)> {
+    let n: u64 = b.len()
+    let k: u64 = skip_ws(b, pos)
+    // Unwrap os.path.expanduser( ... ) or Path( ... )
+    let wrapped: bool = false
+    if bytes_starts_with(b[k..n], "os.path.expanduser(") {
+        k = skip_ws(b, k + 19)
+        wrapped = true
+    } else if bytes_starts_with(b[k..n], "expanduser(") {
+        k = skip_ws(b, k + 11)
+        wrapped = true
+    } else if bytes_starts_with(b[k..n], "pathlib.Path(") {
+        k = skip_ws(b, k + 13)
+        wrapped = true
+    } else if bytes_starts_with(b[k..n], "Path(") {
+        k = skip_ws(b, k + 5)
+        wrapped = true
+    }
+    // Handle Path.home() / "sub" or Path.home()
+    if bytes_starts_with(b[k..n], "Path.home()") || bytes_starts_with(b[k..n], "pathlib.Path.home()") {
+        let p_end: u64 = if bytes_starts_with(b[k..n], "pathlib.") { k + 19 } else { k + 11 }
+        let after = skip_ws(b, p_end)
+        if after < n && b[after] == '/' {
+            let sub_p = skip_ws(b, after + 1)
+            if parse_py_quoted_str_at(b, sub_p) is .Some((s, e, nxt)) {
+                let tail = slice_str(code, s, e)
+                let end_pos = if wrapped {
+                    let cp = skip_ws(b, nxt)
+                    if cp < n && b[cp] == ')' { cp + 1 } else { nxt }
+                } else { nxt }
+                return .Some(("~/$tail", end_pos))
+            }
+        }
+        return .Some(("~", p_end))
+    }
+    if parse_py_quoted_str_at(b, k) is .Some((s, e, nxt)) {
+        let pstr = slice_str(code, s, e)
+        let end_pos = if wrapped {
+            let cp = skip_ws(b, nxt)
+            if cp < n && b[cp] == ')' { cp + 1 } else { nxt }
+        } else { nxt }
+        return .Some((move pstr, end_pos))
+    }
+    .None
+}
+
+priv fn analyze_inline_file_ops(code: str, mut acc: Acc) {
+    let b: [u8] = code
+    let n: u64 = b.len()
+
+    // 1. open(path, mode) — use full write_target_sev() when opened for writing/appending
+    let op: u64 = 0
+    while bytes_find_from(b, "open(", op) is .Some(idx) {
+        if idx == 0 || !is_word_byte(b[idx - 1]) {
+            if extract_py_path_arg(code, b, idx + 5) is .Some((path, after_path)) {
+                let is_write: bool = false
+                let k: u64 = skip_ws(b, after_path)
+                if k < n && b[k] == ',' {
+                    let mk: u64 = skip_ws(b, k + 1)
+                    if bytes_starts_with(b[mk..n], "mode=") { mk = skip_ws(b, mk + 5) }
+                    if parse_py_quoted_str_at(b, mk) is .Some((ms, me, _)) {
+                        for mi in ms..me {
+                            let mc: u8 = b[mi]
+                            if mc == 'w' || mc == 'a' || mc == 'x' || mc == '+' { is_write = true }
+                        }
+                    }
+                }
+                // Check if followed by .write( / .writelines( / .truncate(
+                let scan_end: u64 = if after_path + 48 < n { after_path + 48 } else { n }
+                let near = b[after_path..scan_end]
+                if bytes_contains_str(near, ".write(") || bytes_contains_str(near, ".writelines(") || bytes_contains_str(near, ".truncate(") {
+                    is_write = true
+                }
+                if is_write {
+                    let (sv, why) = write_target_sev(path)
+                    if sv == .Risky {
+                        acc_add(mut acc, .Risky, "inline code writes protected path: $why")
+                    }
+                } else if is_critical_file(path) || is_block_device(path) {
+                    acc_add(mut acc, .Risky, "opens a critical system file/device ($path)")
+                }
+            }
+        }
+        op = idx + 5
+    }
+
+    // 2. Recursive & non-recursive delete APIs using full delete_path_sev() (resolves /tmp/../etc, ~/.claude, etc.)
+    let rec_fns: [str; 4] = ["shutil.rmtree(", "rmtree(", "rmSync(", "FileUtils.rm_rf("]
+    for fn_name in rec_fns {
+        let fb: [u8] = fn_name
+        let p: u64 = 0
+        while bytes_find_from(b, fb, p) is .Some(idx) {
+            if extract_py_path_arg(code, b, idx + fb.len()) is .Some((path, _)) {
+                let (sv, why) = delete_path_sev(path, true)
+                if sv == .Risky {
+                    acc_add(mut acc, .Risky, "inline code deletes protected path: $why")
+                }
+            }
+            p = idx + fb.len()
+        }
+    }
+    let del_fns: [str; 7] = ["os.remove(", "os.unlink(", "os.rmdir(", "unlinkSync(", "rmdirSync(", "File.delete(", "File.unlink("]
+    for fn_name in del_fns {
+        let fb: [u8] = fn_name
+        let p: u64 = 0
+        while bytes_find_from(b, fb, p) is .Some(idx) {
+            if extract_py_path_arg(code, b, idx + fb.len()) is .Some((path, _)) {
+                let (sv, why) = delete_path_sev(path, false)
+                if sv == .Risky {
+                    acc_add(mut acc, .Risky, "inline code deletes protected path: $why")
+                }
+            }
+            p = idx + fb.len()
+        }
+    }
+
+    // 3. pathlib.Path(path).unlink() / .rmdir() / .write_text() / .write_bytes() / .chmod()
+    let pp: u64 = 0
+    while bytes_find_from(b, "Path(", pp) is .Some(idx) {
+        if extract_py_path_arg(code, b, idx) is .Some((path, after_path)) {
+            let tail = b[after_path..n]
+            if bytes_starts_with(tail, ".unlink(") || bytes_starts_with(tail, ".rmdir(") {
+                let (sv, why) = delete_path_sev(path, false)
+                if sv == .Risky { acc_add(mut acc, .Risky, "inline code deletes protected path via Path: $why") }
+            } else if bytes_starts_with(tail, ".write_text(") || bytes_starts_with(tail, ".write_bytes(") {
+                let (sv, why) = write_target_sev(path)
+                if sv == .Risky { acc_add(mut acc, .Risky, "inline code writes protected path via Path: $why") }
+            } else if bytes_starts_with(tail, ".chmod(") {
+                let (sv, why) = perm_target_sev(path, false)
+                if sv == .Risky { acc_add(mut acc, .Risky, "inline code changes permissions via Path: $why") }
+            }
+        }
+        pp = idx + 5
+    }
+
+    // 4. shutil.move / os.rename / os.replace / shutil.copy* destination overwrite check
+    let dst_fns: [str; 6] = ["shutil.move(", "os.rename(", "os.replace(", "shutil.copy(", "shutil.copy2(", "shutil.copyfile("]
+    for fn_name in dst_fns {
+        let fb: [u8] = fn_name
+        let p: u64 = 0
+        while bytes_find_from(b, fb, p) is .Some(idx) {
+            if extract_py_path_arg(code, b, idx + fb.len()) is .Some((_, after1)) {
+                let k: u64 = skip_ws(b, after1)
+                if k < n && b[k] == ',' {
+                    if extract_py_path_arg(code, b, k + 1) is .Some((dst, _)) {
+                        let (sv, why) = write_target_sev(dst)
+                        if sv == .Risky {
+                            acc_add(mut acc, .Risky, "inline code overwrites protected path: $why")
+                        }
+                    }
+                }
+            }
+            p = idx + fb.len()
+        }
+    }
+
+    // 5. SQL inside .execute("...") / .executescript("...")
+    let sql_fns: [str; 2] = [".execute(", ".executescript("]
+    for fn_name in sql_fns {
+        let fb: [u8] = fn_name
+        let p: u64 = 0
+        while bytes_find_from(b, fb, p) is .Some(idx) {
+            let k: u64 = skip_ws(b, idx + fb.len())
+            if parse_py_quoted_str_at(b, k) is .Some((s, e, _)) {
+                let sql_str = slice_str(code, s, e)
+                let (sv, why) = sql_severity(sql_str)
+                if sv == .Risky {
+                    acc_add(mut acc, .Risky, "inline code runs destructive SQL: $why")
+                }
+            }
+            p = idx + fb.len()
+        }
+    }
+}
+
+priv fn analyze_embedded_shell_calls(code: str, depth: u64, mut ctx: Ctx, mut acc: Acc) {
+    if depth >= MAX_DEPTH { return }
+    let b: [u8] = code
+    let n: u64 = b.len()
+    let fns: [str; 12] = [
+        "os.system(", "os.popen(", "subprocess.run(", "subprocess.call(", "subprocess.Popen(",
+        "subprocess.check_output(", "subprocess.check_call(", "subprocess.getoutput(",
+        "subprocess.getstatusoutput(", "execSync(", "spawnSync(", "spawn("
+    ]
+    for fn_name in fns {
+        let fb: [u8] = fn_name
+        let p: u64 = 0
+        while bytes_find_from(b, fb, p) is .Some(idx) {
+            let arg_pos: u64 = skip_ws(b, idx + fb.len())
+            if arg_pos < n {
+                if b[arg_pos] == '[' || b[arg_pos] == '(' {
+                    // List/tuple of command tokens: ["docker", "run", ...]
+                    let toks: Vec<str> = []
+                    let cur: u64 = skip_ws(b, arg_pos + 1)
+                    while toks.len() < 32 {
+                        if parse_py_quoted_str_at(b, cur) is .Some((s, e, nxt)) {
+                            toks.push(slice_str(code, s, e))
+                            cur = skip_ws(b, nxt)
+                            if cur < n && b[cur] == ',' {
+                                cur = skip_ws(b, cur + 1)
+                                continue
+                            }
+                        }
+                        break
+                    }
+                    if toks.len() > 0 {
+                        let (s2, ex2) = classify_segment(toks.view_of(), depth + 1, mut ctx, false)
+                        let worst_v: Verdict = s2.verdict
+                        let worst_why: str = if s2.reasons.len() > 0 { s2.reasons[0].clone() } else { "risky command" }
+                        for ex in ex2 {
+                            if ex.verdict > worst_v {
+                                worst_v = ex.verdict
+                                worst_why = if ex.reasons.len() > 0 { ex.reasons[0].clone() } else { "risky command" }
+                            }
+                        }
+                        if worst_v == .Risky {
+                            acc_add(mut acc, .Risky, "inline code executes a risky command: $worst_why")
+                        }
+                    }
+                } else if parse_py_quoted_str_at(b, arg_pos) is .Some((s, e, nxt)) {
+                    let first_str = slice_str(code, s, e)
+                    // Check for spawn("cmd", ["arg1", "arg2"]) pattern
+                    let after_first = skip_ws(b, nxt)
+                    let used_list: bool = false
+                    if after_first < n && b[after_first] == ',' {
+                        let list_pos = skip_ws(b, after_first + 1)
+                        if list_pos < n && b[list_pos] == '[' {
+                            let toks: Vec<str> = [first_str.clone()]
+                            let cur: u64 = skip_ws(b, list_pos + 1)
+                            while toks.len() < 32 {
+                                if parse_py_quoted_str_at(b, cur) is .Some((as1, ae1, anxt)) {
+                                    toks.push(slice_str(code, as1, ae1))
+                                    cur = skip_ws(b, anxt)
+                                    if cur < n && b[cur] == ',' {
+                                        cur = skip_ws(b, cur + 1)
+                                        continue
+                                    }
+                                }
+                                break
+                            }
+                            if toks.len() > 1 {
+                                used_list = true
+                                let (s2, ex2) = classify_segment(toks.view_of(), depth + 1, mut ctx, false)
+                                let worst_v: Verdict = s2.verdict
+                                let worst_why: str = if s2.reasons.len() > 0 { s2.reasons[0].clone() } else { "risky command" }
+                                for ex in ex2 {
+                                    if ex.verdict > worst_v {
+                                        worst_v = ex.verdict
+                                        worst_why = if ex.reasons.len() > 0 { ex.reasons[0].clone() } else { "risky command" }
+                                    }
+                                }
+                                if worst_v == .Risky {
+                                    acc_add(mut acc, .Risky, "inline code executes a risky command: $worst_why")
+                                }
+                            }
+                        }
+                    }
+                    if !used_list {
+                        let r = analyze(first_str, depth + 1, mut ctx)
+                        if r.verdict == .Risky {
+                            let why = if r.reasons.len() > 0 { r.reasons[0].clone() } else { "risky shell command" }
+                            acc_add(mut acc, .Risky, "inline code executes a risky shell command: $why")
+                        }
+                    }
+                }
+            }
+            p = idx + fb.len()
+        }
+    }
+}
+
+priv fn inline_code_sev(code: str, depth: u64, mut ctx: Ctx) -> (Verdict, Vec<str>) {
     let acc = new_acc()
     acc_add(mut acc, .Review, "inline code passed to an interpreter (not statically verifiable)")
     if check_inline_risky(code) is .Some(why) {
         acc_add(mut acc, .Risky, why)
     }
+    analyze_inline_file_ops(code, mut acc)
+    analyze_embedded_shell_calls(code, depth, mut ctx, mut acc)
     let cb: [u8] = code
     if bytes_contains_str(cb, "__SUBST__") && ctx.net_subst {
         acc_add(mut acc, .Risky, "executes output fetched from the network")

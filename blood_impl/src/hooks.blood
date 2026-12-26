@@ -126,22 +126,50 @@ priv fn forward_to_tuios(tuios_bin: str, raw_stdin: str, forward_args: [str], lo
     exit_to_u8(proc_out.status)
 }
 
-priv fn emit_claude_decision(behavior: str, message: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn emit_claude_decision(event_name: str, behavior: str, message: Option<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"#)
-    std.json.push_str(mut out, behavior)
-    if message is .Some(msg) {
-        if msg.len() > 0 {
-            out.push_str(r#","message":"#)
-            std.json.push_str(mut out, msg)
+    if event_name == "PreToolUse" {
+        out.push_str(r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"#)
+        std.json.push_str(mut out, behavior)
+        if message is .Some(msg) {
+            if msg.len() > 0 {
+                out.push_str(r#","permissionDecisionReason":"#)
+                std.json.push_str(mut out, msg)
+            }
         }
+        out.push_str("}}\n")
+    } else {
+        out.push_str(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"#)
+        std.json.push_str(mut out, behavior)
+        if message is .Some(msg) {
+            if msg.len() > 0 {
+                out.push_str(r#","message":"#)
+                std.json.push_str(mut out, msg)
+            }
+        }
+        out.push_str("}}}\n")
     }
-    out.push_str("}}}\n")
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+priv fn is_standalone_tuios(tuios_bin: str) -> bool {
+    let low = to_lower_ascii(tuios_bin.trim())
+    low == "none" || low == "off" || low == "false" || low == "0"
+}
+
 pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let standalone_flag: bool = false
+    let clean_fwd: Vec<str> = []
+    for a in forward_args {
+        if a == "--standalone" {
+            standalone_flag = true
+        } else {
+            clean_fwd.push(a.clone())
+        }
+    }
     let tuios_bin = std.sys.Env.var("CLAUDE_GUARD_TUIOS") ?? "tuios"
+    let standalone_env = to_lower_ascii((std.sys.Env.var("CLAUDE_GUARD_STANDALONE") ?? "").trim())
+    let standalone: bool = standalone_flag || standalone_env == "1" || standalone_env == "true" || standalone_env == "yes" || is_standalone_tuios(tuios_bin)
     let log_path = match std.sys.Env.var("CLAUDE_GUARD_LOG") {
         .Some(p) if p.len() > 0 => p,
         _ => default_state_log("claude-permission-guard.log"),
@@ -169,24 +197,28 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
         },
     }
     let .Some(doc) = doc_opt else {
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+        return if standalone { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
     let root = doc.root()
     if !root.is_object() {
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+        return if standalone { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
 
+    let event_name: str = "PermissionRequest"
     if root.get("hook_event_name") is .Some(ev_node) {
         if ev_node.as_str() is .Some(ev) {
-            if ev.len() > 0 && ev != "PermissionRequest" {
-                return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+            if ev.len() > 0 {
+                if ev != "PermissionRequest" && ev != "PreToolUse" {
+                    return if standalone { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
+                }
+                event_name = move ev
             }
         }
     }
 
     let tool_name: str = if root.get("tool_name") is .Some(tn) { tn.as_str() ?? "" } else { "" }
     if tool_name != "Bash" {
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+        return if standalone || event_name == "PreToolUse" { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
 
     let command_opt: Option<str> = if root.get("tool_input") is .Some(ti) {
@@ -204,7 +236,7 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
         json_push_kv_str(mut rec, true, "ts", now_iso_ts())
         rec.push_byte('}')
         append_log_line(log_path, rec.into_str_lossy())
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+        return if standalone || event_name == "PreToolUse" { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
     if is_blank(command) {
         let rec = std.bytes.Bytes.with_capacity(128)
@@ -215,7 +247,7 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
         json_push_kv_str(mut rec, true, "ts", now_iso_ts())
         rec.push_byte('}')
         append_log_line(log_path, rec.into_str_lossy())
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+        return if standalone || event_name == "PreToolUse" { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
 
     let session_id: Option<str> = if root.get("session_id") is .Some(sn) { sn.as_str() } else { .None }
@@ -228,7 +260,8 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
 
     let rec = std.bytes.Bytes.with_capacity(256)
     rec.push_byte('{')
-    json_push_kv_str(mut rec, false, "tool", tool_name)
+    json_push_kv_str(mut rec, false, "event", event_name)
+    json_push_kv_str(mut rec, true, "tool", tool_name)
     json_push_kv_str(mut rec, true, "command", command)
     json_push_kv_str(mut rec, true, "verdict", detail.verdict)
     json_push_kv_str_list(mut rec, true, "reasons", detail.reasons.view_of())
@@ -239,11 +272,24 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
     rec.push_byte('}')
     append_log_line(log_path, rec.into_str_lossy())
 
-    if dry_run || action == "escalate" {
-        return forward_to_tuios(tuios_bin, raw_stdin, forward_args, log_path)
+    if dry_run {
+        return if standalone || event_name == "PreToolUse" { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
+    }
+    if action == "escalate" {
+        if event_name == "PreToolUse" {
+            let reason_text = if detail.reasons.len() > 0 {
+                join_slice(detail.reasons.view_of(), "; ")
+            } else {
+                "flagged for review by shell-classifier"
+            }
+            emit_claude_decision(event_name, "ask", .Some("Review required by shell-classifier: $reason_text"))?
+            return 0u8
+        }
+        return if standalone { 0u8 } else { forward_to_tuios(tuios_bin, raw_stdin, clean_fwd.view_of(), log_path) }
     }
     if action == "allow" {
-        emit_claude_decision("allow", .None)?
+        let msg: Option<str> = if event_name == "PreToolUse" { .Some("Allowed by shell-classifier (NOT_FLAGGED)") } else { .None }
+        emit_claude_decision(event_name, "allow", msg)?
         return 0u8
     }
     let reason_text = if detail.reasons.len() > 0 {
@@ -251,7 +297,7 @@ pub fn run_claude_guard(forward_args: [str]) -> u8 needs { std.sys.Env, std.sys.
     } else {
         "flagged as RISKY by shell-classifier"
     }
-    emit_claude_decision("deny", .Some("Blocked by shell-classifier: $reason_text"))?
+    emit_claude_decision(event_name, "deny", .Some("Blocked by shell-classifier: $reason_text"))?
     0u8
 }
 

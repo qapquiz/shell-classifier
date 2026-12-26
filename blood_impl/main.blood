@@ -1,7 +1,6 @@
 namespace shell_classifier
 
-priv fn format_explain(cmd: str) -> str {
-    let d = classify_detailed(cmd)
+priv fn format_explain_detail(d: Detail, cmd: str) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str(d.verdict)
     out.push_str("  ")
@@ -86,7 +85,23 @@ priv fn run_stdin_stream(use_json: bool) -> u8 needs { std.sys.Stdio } fails { s
 }
 
 priv fn usage_text() -> str {
-    "usage: shell-classifier [--json] [--explain] [--stdin] [--bench [--iterations N]] [command ...]\n       shell-classifier claude-guard [tuios-agent-hook-args...]\n       shell-classifier tuios-hook\n"
+    "usage: shell-classifier [--json] [--explain] [--exit-code|-e] [--stdin] [--bench [--iterations N]] [command ...]\n       shell-classifier claude-guard [--standalone] [tuios-agent-hook-args...]\n       shell-classifier tuios-hook\n"
+}
+
+priv fn verdict_exit_code(v: Verdict) -> u8 {
+    match v {
+        .NotFlagged => 0u8,
+        .Review => 1u8,
+        .Risky => 2u8,
+    }
+}
+
+priv fn verdict_str_exit_code(s: str) -> u8 {
+    match s {
+        "RISKY" => 2u8,
+        "REVIEW" => 1u8,
+        _ => 0u8,
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -100,6 +115,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 
     let use_json: bool = false
     let use_explain: bool = false
+    let use_exit_code: bool = false
     let use_stdin: bool = false
     let use_bench: bool = false
     let iterations: u64 = 300
@@ -112,6 +128,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             use_json = true
         } else if a == "--explain" {
             use_explain = true
+        } else if a == "--exit-code" || a == "-e" {
+            use_exit_code = true
         } else if a == "--stdin" {
             use_stdin = true
         } else if a == "--bench" {
@@ -144,13 +162,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 
     let cmd = join_spaces(cmd_parts)
     if use_json {
-        let encoded = std.json.encode(classify_detailed(cmd))
+        let d = classify_detailed(cmd)
+        let rc: u8 = if use_exit_code { verdict_str_exit_code(d.verdict) } else { 0u8 }
+        let encoded = std.json.encode(d)
         let pretty = std.json.format_pretty(encoded)?
         std.sys.Stdio.write_out("$pretty\n")?
+        return rc
     } else if use_explain {
-        std.sys.Stdio.write_out(format_explain(cmd))?
+        let d = classify_detailed(cmd)
+        let rc: u8 = if use_exit_code { verdict_str_exit_code(d.verdict) } else { 0u8 }
+        std.sys.Stdio.write_out(format_explain_detail(d, cmd))?
+        return rc
     } else {
-        std.sys.Stdio.write_out("${verdict_str(classify(cmd))}\n")?
+        let v = classify(cmd)
+        std.sys.Stdio.write_out("${verdict_str(v)}\n")?
+        return if use_exit_code { verdict_exit_code(v) } else { 0u8 }
     }
-    0u8
 }

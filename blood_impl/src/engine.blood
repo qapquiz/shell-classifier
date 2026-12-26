@@ -194,8 +194,8 @@ priv fn heredoc_target_kind(line: str, mstart: u64, mend: u64) -> HeredocKind {
     .None
 }
 
-priv fn inline_check_heredoc(text: str, ctx: Ctx) -> AnalysisResult {
-    let (sev, reasons) = inline_code_sev(text, ctx)
+priv fn inline_check_heredoc(text: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
+    let (sev, reasons) = inline_code_sev(text, depth, mut ctx)
     if sev == .NotFlagged {
         return new_analysis_result()
     }
@@ -229,7 +229,7 @@ priv fn heredoc_shell_head(prefix: str) -> Option<str> {
     }
     if clean.len() == 0 { return .None }
     let head = base_cmd(clean[0])
-    if head == "ssh" { return .Some("ssh") }
+    if head == "ssh" || head == "at" || head == "batch" { return .Some(move head) }
     if head == "sudo" || head == "doas" || head == "run0" {
         for k in 1..clean.len() {
             let t = clean[k]
@@ -334,7 +334,7 @@ priv fn extract_heredocs(text: str, depth: u64, mut ctx: Ctx, mut nested: Vec<An
                     continue
                 },
                 .CodeInterp => {
-                    nested.push(inline_check_heredoc(body_text, ctx))
+                    nested.push(inline_check_heredoc(body_text, depth, mut ctx))
                     continue
                 },
                 _ => (),
@@ -587,7 +587,7 @@ priv fn run_nested(mut seg: Segment, mut extras: Vec<Segment>, cmdline: str, dep
     }
 }
 
-priv fn strip_prefix_words(words: Vec<str>, mut seg: Segment) -> Vec<str> {
+priv fn strip_prefix_words(move words: Vec<str>, mut seg: Segment) -> Vec<str> {
     let i: u64 = 0
     let n: u64 = words.len()
     while i < n {
@@ -619,6 +619,14 @@ priv fn strip_prefix_words(words: Vec<str>, mut seg: Segment) -> Vec<str> {
     let end_idx: u64 = n
     if end_idx - i > 1 && words[end_idx - 1] == "}" {
         end_idx -= 1
+    }
+    // Zero-alloc fast path: nothing stripped at front or back
+    if i == 0 && end_idx == n {
+        return words
+    }
+    if i == 0 {
+        words.truncate(end_idx)
+        return words
     }
     let rest: Vec<str> = Vec.with_capacity(end_idx - i)
     for j in i..end_idx {
@@ -670,12 +678,8 @@ priv fn is_dynamic_word(w: str) -> bool {
     bytes_find_byte_from(wb, '$', 0) is .Some(_) || bytes_contains_str(wb, "__SUBST__") || bytes_contains_str(wb, "__PSUBST__") || has_glob_char(wb)
 }
 
-priv fn is_auth_header_value(a: str) -> bool {
-    let ab: [u8] = a
-    if bytes_starts_with(ab, "-H") || bytes_starts_with(ab, "--header=") || bytes_starts_with(ab, "-u") || bytes_starts_with(ab, "--user=") {
-        return true
-    }
-    let t = a.trim()
+priv fn is_auth_header_text(val: str) -> bool {
+    let t = val.trim()
     let tb: [u8] = t
     let p: u64 = if bytes_starts_with_ci(tb, "proxy-authorization") {
         19
@@ -686,6 +690,26 @@ priv fn is_auth_header_value(a: str) -> bool {
     }
     while p < tb.len() && is_ascii_space(tb[p]) { p += 1 }
     p < tb.len() && tb[p] == ':'
+}
+
+priv fn is_auth_header_value(prev: str, a: str) -> bool {
+    if prev == "-u" || prev == "--user" || prev == "--oauth2-bearer" || prev == "--proxy-user" || prev == "--http-password" || prev == "--password" || prev == "--token" || prev == "-t" {
+        return true
+    }
+    let ab: [u8] = a
+    if bytes_starts_with(ab, "-u") || bytes_starts_with(ab, "--user=") {
+        return true
+    }
+    if prev == "-H" || prev == "--header" {
+        return is_auth_header_text(a)
+    }
+    if bytes_starts_with(ab, "--header=") {
+        return is_auth_header_text(slice_str(a, 9, ab.len()))
+    }
+    if bytes_starts_with(ab, "-H") && ab.len() > 2 {
+        return is_auth_header_text(slice_str(a, 2, ab.len()))
+    }
+    is_auth_header_text(a)
 }
 
 priv fn sniff_unknown(mut seg: Segment, cmd: str, words: [str], depth: u64, mut ctx: Ctx) {
@@ -749,17 +773,26 @@ priv fn stdin_feeds(mut seg: Segment, redirs: Vec<(bool, str)>, herestrings: Vec
                 run_nested(mut seg, mut extras, c, depth, mut ctx, "$sc shell escape: ", "database client runs a shell command")
             }
         }
-        if seg.info.interpreter_stdin {
-            if seg.interp.len() == 0 || is_shell(seg.interp) {
-                let lbl = if seg.interp.len() > 0 { seg.interp.clone() } else { "shell" }
+        if seg.info.interpreter_stdin || seg.cmd == "at" || seg.cmd == "batch" {
+            if seg.cmd == "at" || seg.cmd == "batch" || seg.interp.len() == 0 || is_shell(seg.interp) {
+                let lbl = if seg.interp.len() > 0 { seg.interp.clone() } else if seg.cmd.len() > 0 { seg.cmd.clone() } else { "shell" }
                 let r = analyze(hs, depth + 1, mut ctx)
                 absorb_into(mut seg, mut extras, move r, "$lbl <<<: ", ctx.detailed)
             } else {
-                let (v, why) = inline_code_sev(hs, ctx)
+                let (v, why) = inline_code_sev(hs, depth, mut ctx)
                 seg_add_many(mut seg, v, why)
             }
         } else if !is_db_client(seg.cmd) && (has_devtcp(hs) || has_forkbomb(hs)) {
             seg_add_one(mut seg, .Risky, "here-string contains a network shell redirection / fork bomb")
+        }
+    }
+    if seg.info.network {
+        for (is_write, path) in redirs {
+            if !is_write && is_sensitive(path) {
+                seg.info.secret = true
+                seg.info.upload = true
+                seg_add_one(mut seg, .Risky, "sends sensitive file $path over a network command's stdin")
+            }
         }
     }
     if seg.info.interpreter_stdin {
@@ -813,7 +846,7 @@ priv fn classify_segment(raw_tokens: [str], depth: u64, mut ctx: Ctx, need_text:
             }
         }
     }
-    let words = strip_prefix_words(words0, mut seg)
+    let words = strip_prefix_words(move words0, mut seg)
     let declined: bool = false
     while words.len() > 0 {
         let cmd = base_cmd(words[0])
@@ -832,7 +865,7 @@ priv fn classify_segment(raw_tokens: [str], depth: u64, mut ctx: Ctx, need_text:
             break
         }
         if new_opt is .Some(new_words) {
-            words = strip_prefix_words(new_words, mut seg)
+            words = strip_prefix_words(move new_words, mut seg)
         }
     }
     if words.len() > 0 && is_dynamic_word(words[0]) {
@@ -879,7 +912,7 @@ priv fn classify_segment(raw_tokens: [str], depth: u64, mut ctx: Ctx, need_text:
             if ctx.secret_subst {
                 seg.info.secret = true
                 seg_add_one(mut seg, .Review, "uses output of a command substitution that reads secrets")
-                let auth_header: bool = is_auth_opt(prev) || is_auth_header_value(a)
+                let auth_header: bool = is_auth_header_value(prev, a)
                 if seg.info.network && bytes_contains_str(ab, "__SUBST__") && !auth_header {
                     seg_add_one(mut seg, .Risky, "sends the output of a secret-reading command over the network")
                 }
@@ -999,7 +1032,7 @@ priv fn apply_pipeline_rules(mut group: Vec<Segment>, depth: u64, mut ctx: Ctx) 
                             seg_add_many(mut group[i], r.verdict, rs)
                         }
                     } else {
-                        let (v, why) = inline_code_sev(echoed, ctx)
+                        let (v, why) = inline_code_sev(echoed, depth, mut ctx)
                         seg_add_many(mut group[i], v, why)
                     }
                 }
@@ -1092,10 +1125,19 @@ priv fn apply_chain_rules(mut groups: Vec<Vec<Segment>>) {
 }
 
 priv fn tokens_need_pipe_text(tokens: [str]) -> bool {
+    let has_pipe: bool = false
+    let has_consumer: bool = false
     for t in tokens {
-        if is_pipe_sep(t) { return true }
+        if is_pipe_sep(t) {
+            has_pipe = true
+        } else {
+            let b = base_cmd(t)
+            if b == "echo" || b == "printf" || is_db_client(b) {
+                has_consumer = true
+            }
+        }
     }
-    false
+    has_pipe && has_consumer
 }
 
 priv fn analyze_tokens(tokens: [str], depth: u64, mut ctx: Ctx) -> AnalysisResult {
@@ -1246,19 +1288,53 @@ pub fn analyze(command: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
     if is_blank(command) {
         return res
     }
+    // Single-pass byte scan to skip unnecessary preprocessing passes & clones on typical commands
+    let cb: [u8] = command
+    let has_hash_cr: bool = false
+    let has_lt: bool = false
+    let has_bslash: bool = false
+    let has_subst: bool = false
+    let has_brace: bool = false
+    let has_nl: bool = false
+    let has_slash: bool = false
+    let has_paren: bool = false
+    for i in 0..cb.len() {
+        match cb[i] {
+            '#' | '\r' => has_hash_cr = true,
+            '<' => has_lt = true,
+            '\\' => has_bslash = true,
+            '$' | '`' => has_subst = true,
+            '(' => { has_subst = true; has_paren = true },
+            '{' => has_brace = true,
+            '\n' => has_nl = true,
+            '/' => has_slash = true,
+            _ => (),
+        }
+    }
+
     let nested: Vec<AnalysisResult> = []
-    let text = strip_comments(command)
-    text = extract_heredocs(text, depth, mut ctx, mut nested)
-    text = join_continuations(text)
-    text = extract_substitutions(text, depth, mut ctx, mut nested)
-    text = normalize_words(text, mut ctx)
+    let text = if has_hash_cr { strip_comments(command) } else { command.clone() }
+    if has_lt {
+        text = extract_heredocs(text, depth, mut ctx, mut nested)
+    }
+    if has_bslash && has_nl {
+        text = join_continuations(text)
+    }
+    if has_subst {
+        text = extract_substitutions(text, depth, mut ctx, mut nested)
+    }
+    if has_subst || has_brace {
+        text = normalize_words(text, mut ctx)
+    }
     for r in move nested {
         if r.info.network { ctx.net_subst = true }
         if r.info.secret { ctx.secret_subst = true }
         result_absorb(mut res, move r)
     }
-    text = replace_newlines_with_semi(text)
-    if has_devtcp(text) {
+    if has_nl {
+        text = replace_newlines_with_semi(text)
+    }
+    if has_slash && has_devtcp(text) {
         res.segments.push(Segment {
             text: "bash /dev/tcp redirection",
             cmd: "",
@@ -1266,7 +1342,7 @@ pub fn analyze(command: str, depth: u64, mut ctx: Ctx) -> AnalysisResult {
             reasons: ["network shell redirection (reverse shell pattern)"],
         })
     }
-    if has_forkbomb(text) {
+    if has_paren && has_brace && has_forkbomb(text) {
         res.segments.push(Segment {
             text: "fork bomb",
             cmd: "",

@@ -634,7 +634,7 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
                 return []
             }
         }
-        let (v, why) = inline_code_sev(code, ctx)
+        let (v, why) = inline_code_sev(code, depth, mut ctx)
         seg_add_many(mut seg, v, why)
         return []
     }
@@ -645,14 +645,20 @@ priv fn apply_interpreter(cmd: str, args: [str], w: WrapperSpec, mut seg: Segmen
             out.append_move(move after)
             return out
         }
-        if m == "http.server" || m == "SimpleHTTPServer" || m == "CGIHTTPServer" {
-            let is_help: bool = false
-            for a in after {
-                if a == "-h" || a == "--help" { is_help = true }
-            }
-            if !is_help {
+        let is_help: bool = for a in after {
+            if a == "-h" || a == "--help" { break true }
+        } else {
+            false
+        }
+        if !is_help {
+            if m == "http.server" || m == "SimpleHTTPServer" || m == "CGIHTTPServer" || m == "xmlrpc.server" || m == "smtpd" {
                 seg.info.network = true
-                seg_add_one(mut seg, .Review, "starts an HTTP server exposing local files over the network ($m)")
+                seg_add_one(mut seg, .Review, "starts a Python network server ($m)")
+            } else if m == "webbrowser" {
+                seg.info.network = true
+                seg_add_one(mut seg, .Review, "opens a URL/browser via python -m webbrowser")
+            } else if m == "pdb" || m == "code" {
+                seg_add_one(mut seg, .Review, "starts an interactive Python shell/debugger (python -m $m)")
             }
         }
         return []
@@ -745,10 +751,10 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
             .Some([])
         },
         .Ssh => {
+            seg.info.network = true
             ssh_option_commands(args, mut seg, depth, mut ctx, mut extras)
             let (rest, _) = split_wrapper_opts(cmd, args)
             if rest.len() >= 2 {
-                seg.info.network = true
                 seg.info.upload = true
                 seg_add_one(mut seg, .Review, "runs a command on a remote host")
                 let remote_cmd = join_spaces_from(rest, 1)
@@ -840,13 +846,13 @@ priv fn apply_wrapper(cmd: str, args: [str], w: WrapperSpec, mut seg: Segment, d
                 let parsed: Option<Vec<str>> = try { .Some(tokenize(sp)?) } catch { ParseError {} => .None }
                 if parsed is .Some(toks) {
                     for j in tail_start..args.len() { toks.push(args[j].clone()) }
-                    return .Some(strip_prefix_words(toks, mut seg))
+                    return .Some(strip_prefix_words(move toks, mut seg))
                 }
                 seg_add_one(mut seg, .Review, "env -S string could not be parsed")
                 return .Some([])
             }
             let (rest, _) = split_wrapper_opts(cmd, args)
-            let stripped = strip_prefix_words(rest, mut seg)
+            let stripped = strip_prefix_words(move rest, mut seg)
             if stripped.len() == 0 {
                 seg.info.secret = true
                 seg_add_one(mut seg, .Review, "prints the environment (may expose secrets)")

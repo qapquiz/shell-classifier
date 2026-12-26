@@ -9,7 +9,16 @@ priv fn needs_norm(p: str) -> bool {
     if is_ascii_space(b[0]) || is_ascii_space(b[n - 1]) || b[0] == '\'' || b[0] == '"' || b[n - 1] == '\'' || b[n - 1] == '"' { return true }
     if b[0] == '$' && (bytes_starts_with(b, r"$HOME") || bytes_starts_with(b, r"${HOME}")) { return true }
     if n > 1 && b[n - 1] == '/' { return true }
-    if bytes_contains_str(b, "//") || bytes_contains_str(b, "/.") || bytes_contains_str(b, "./") { return true }
+    // Single pass check for "//", "/.", "./"
+    let i: u64 = 0
+    while i + 1 < n {
+        let c: u8 = b[i]
+        let nx: u8 = b[i + 1]
+        if (c == '/' && (nx == '/' || nx == '.')) || (c == '.' && nx == '/') {
+            return true
+        }
+        i += 1
+    }
     false
 }
 
@@ -367,6 +376,26 @@ priv fn is_claude_settings_norm(p: str) -> bool {
         let idx = b.len() - 27
         if idx == 0 || b[idx - 1] == '/' { return true }
     }
+    if bytes_ends_with(b, ".claude.json") {
+        let idx = b.len() - 12
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".mcp.json") {
+        let idx = b.len() - 9
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".cursor/mcp.json") {
+        let idx = b.len() - 16
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".codex/config.toml") {
+        let idx = b.len() - 18
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
+    if bytes_ends_with(b, ".windsurf/mcp_config.json") {
+        let idx = b.len() - 25
+        if idx == 0 || b[idx - 1] == '/' { return true }
+    }
     if has_path_component(b, ".claude/hooks") { return true }
     if bytes_find_str(b, ".claude/hooks/") is .Some(idx) {
         if idx == 0 || b[idx - 1] == '/' { return true }
@@ -638,7 +667,7 @@ priv fn is_sensitive_norm(p: str) -> bool {
     // 3. .ssh, substring & suffix patterns (all contain '.')
     if has_dot {
         if is_tfstate_path(b) { return true }
-        if bytes_ends_with(b, ".ssh") || bytes_ends_with(b, ".ssh/") || (has_slash && (has_ssh_key_in_path(b) || bytes_contains_str(b, ".ssh/authorized_keys") || bytes_contains_str(b, ".ssh/known_hosts"))) {
+        if bytes_ends_with(b, ".ssh") || bytes_ends_with(b, ".ssh/") || bytes_ends_with(b, ".aws") || bytes_ends_with(b, ".aws/") || bytes_ends_with(b, ".gnupg") || bytes_ends_with(b, ".gnupg/") || (has_slash && (has_ssh_key_in_path(b) || bytes_contains_str(b, ".ssh/authorized_keys") || bytes_contains_str(b, ".ssh/known_hosts"))) {
             return true
         }
         if has_slash {
@@ -874,6 +903,9 @@ priv fn delete_path_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     if bytes_starts_with(b, "/var/") || bytes_starts_with(b, "/opt/") || bytes_starts_with(b, "/srv/") || bytes_starts_with(b, "/root/") || bytes_starts_with(b, "/snap/") || bytes_starts_with(b, "/mnt/") || bytes_starts_with(b, "/media/") {
         return (.Review, "deletes under $p")
     }
+    if is_claude_settings_norm(p) || (recursive && (p == "~/.claude" || bytes_ends_with(b, "/.claude"))) {
+        return (.Risky, "deletes AI agent security/MCP configuration ($p)")
+    }
     if is_temp_norm(p) {
         return (.NotFlagged, "")
     }
@@ -1013,6 +1045,9 @@ priv fn perm_target_sev(raw_p: str, recursive: bool) -> (Verdict, str) {
     }
     if bytes_starts_with(b, "/etc/") || bytes_starts_with(b, "/var/") || bytes_starts_with(b, "/opt/") || bytes_starts_with(b, "/home/") || bytes_starts_with(b, "/root/") || p == "/etc" {
         return (.Review, "changes permissions under $p")
+    }
+    if is_claude_settings_norm(p) {
+        return (.Risky, "changes permissions on AI agent security/MCP configuration ($p)")
     }
     if p == "~/.ssh" || bytes_starts_with(b, "~/.ssh/") {
         return (.Review, "changes permissions on SSH files")

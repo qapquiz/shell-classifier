@@ -417,6 +417,104 @@ priv fn rule_find(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut e
     acc_into_result(move acc)
 }
 
+priv fn rule_fd(args: [str], mut seg: Segment, depth: u64, mut ctx: Ctx, mut extras: Vec<Segment>) -> (Verdict, Vec<str>) {
+    let acc = new_acc()
+    let exec_idx: Option<u64> = .None
+    let exec_flag: str = ""
+    let n: u64 = args.len()
+    let i: u64 = 0
+    let roots: Vec<str> = []
+    let pos_count: u64 = 0
+    while i < n {
+        let a = args[i]
+        if a == "-x" || a == "--exec" || a == "-X" || a == "--exec-batch" {
+            exec_idx = .Some(i + 1)
+            exec_flag = a.clone()
+            break
+        }
+        let ab: [u8] = a
+        if ab.len() > 0 && ab[0] == '-' {
+            match a {
+                "-d" | "--max-depth" | "--min-depth" | "--exact-depth" | "-t" | "--type" | "-e" | "--extension" | "-E" | "--exclude" | "-c" | "--color" | "-j" | "--threads" | "-S" | "--size" | "--changed-within" | "--changed-before" | "-o" | "--owner" | "--base-directory" | "--path-separator" | "--search-path" | "--max-results" | "--ignore-file" => {
+                    if a == "--search-path" && i + 1 < n {
+                        roots.push(args[i + 1].clone())
+                    }
+                    i += 2
+                },
+                _ => i += 1,
+            }
+            continue
+        }
+        // fd [pattern] [path...]: first positional is pattern unless it looks like a path or there are multiple positionals
+        pos_count += 1
+        if pos_count >= 2 {
+            roots.push(a.clone())
+        }
+        i += 1
+    }
+    let root: str = if roots.len() > 0 { roots[0].clone() } else { "." }
+    seg.info.find_root = .Some(root.clone())
+    let rb: [u8] = root
+    let relative_root: bool = root == "." || root == "./" || !(rb.len() > 0 && (rb[0] == '/' || rb[0] == '~'))
+
+    if exec_idx is .Some(ei) {
+        let cmd: Vec<str> = []
+        let j: u64 = ei
+        while j < n && args[j] != ";" {
+            cmd.push(args[j].clone())
+            j += 1
+        }
+        if cmd.len() > 0 {
+            let c0 = base_cmd(cmd[0])
+            let has_placeholder: bool = for c in cmd {
+                if c == "{}" || c == "{/}" || c == "{//}" || c == "{.}" || c == "{/.}" {
+                    break true
+                }
+            } else {
+                false
+            }
+            if c0 == "rm" || c0 == "rmdir" || c0 == "unlink" || c0 == "shred" {
+                seg.info.delete = true
+                if c0 == "shred" {
+                    acc_add(mut acc, .Review, "fd $exec_flag shreds every matched file")
+                } else if !relative_root {
+                    let (sv, why) = delete_path_sev(root, true)
+                    if why.len() > 0 {
+                        acc_add(mut acc, sv, "fd $exec_flag deletes under $root: $why")
+                    }
+                } else {
+                    let rec: bool = has_short_flag(cmd.view_of()[1..cmd.len()], 'r') || has_short_flag(cmd.view_of()[1..cmd.len()], 'R')
+                    if rec {
+                        acc_add(mut acc, .Review, "fd $exec_flag recursively deletes matched entries")
+                    }
+                }
+            } else {
+                let sub_cmd: Vec<str> = Vec.with_capacity(cmd.len() + 1)
+                for c in cmd {
+                    if c == "{}" || c == "{/}" || c == "{//}" || c == "{.}" || c == "{/.}" {
+                        sub_cmd.push(root.clone())
+                    } else {
+                        sub_cmd.push(c.clone())
+                    }
+                }
+                if !has_placeholder {
+                    sub_cmd.push(root.clone())
+                }
+                let (s2, ex2) = classify_segment(sub_cmd.view_of(), depth + 1, mut ctx, ctx.detailed)
+                extras.append_move(move ex2)
+                union_info(mut seg.info, s2.info)
+                let prefixed: Vec<str> = Vec.with_capacity(s2.reasons.len())
+                for r in s2.reasons { prefixed.push("fd $exec_flag: $r") }
+                acc_add_many(mut acc, s2.verdict, prefixed)
+                if is_interpreter(base_cmd(sub_cmd[0])) {
+                    acc_add(mut acc, .Review, "fd $exec_flag runs an interpreter on every matched file")
+                }
+            }
+        }
+    }
+    acc_into_result(move acc)
+}
+
 priv fn upload_value(mut acc: Acc, mut info: SegInfo, val: str) {
     info.upload = true
     let vb: [u8] = val
