@@ -188,7 +188,37 @@ $ shell-classifier --bench --iterations 300
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/shell-classifier claude-guard --standalone"
+            "command": "/path/to/shell-classifier claude-guard --standalone",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**With Claude Code [Code Mode](https://code.claude.com/docs/en/code-mode):**
+
+Every shell command executed inside Code Mode JavaScript (`` $`...` ``) still fires `PreToolUse` under `"matcher": "Bash"`, including dynamically constructed commands and compound commands like `cd 'app' && git push`. Because `shell-classifier` classifies every segment and runs in ~1 ms, it handles Code Mode's parallel command bursts without hook timeouts. Pair with `acceptEdits` mode and `"onFailure": "block"` (plus `Read` deny rules for secrets, since `Read`/`Grep`/`Glob` don't go through `Bash`):
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"
+  },
+  "permissions": {
+    "deny": ["Read(./.env)", "Read(./secrets/**)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/shell-classifier claude-guard --standalone",
+            "onFailure": "block"
           }
         ]
       }
